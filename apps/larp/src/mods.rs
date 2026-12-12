@@ -158,7 +158,7 @@ pub fn ultrawide_target() -> Option<UltrawideTarget> {
 /// `game_dir` is the title's folder (its version check).
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
+    let custom = unlisted_resolution(game_dir);
     if !toggled && custom.is_none() {
         return;
     }
@@ -189,12 +189,53 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     }
 }
 
-/// The Resolution option's size (`LARP_RESOLUTION`) when the title's own
-/// mode list lacks it (3440x1440 or a 16:10 preset). These sizes need
-/// [`larp_ultrawide`]'s any-resolution patches, which this then starts
-/// with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = std::env::var("LARP_RESOLUTION").ok()?;
+/// Reads `resolution = <val>` from `<data_dir>/<title_id>/settings.ini` before
+/// `larp_hle::settings::load` runs, so custom VR/ultrawide resolutions saved via
+/// the F10 menu activate `larp_ultrawide`'s any-resolution patches instead of
+/// falling back to a stock 16:9 mode (`1920x1080` / `3840x2160`).
+fn saved_resolution(game_dir: Option<&Path>) -> Option<String> {
+    let cfg = larp_core::Config::load().ok()?;
+    let manifest = game_dir
+        .and_then(|d| std::fs::read_to_string(d.join("MicrosoftGame.config")).ok())
+        .unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let path = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("resolution")
+        {
+            let val = v.trim();
+            if !val.is_empty() && !val.eq_ignore_ascii_case("default") {
+                return Some(val.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// The Resolution option's size (`LARP_RESOLUTION`, `settings.ini`, or the VR
+/// default `2688x2496`) when the title's own mode list lacks it (1.08:1 / 4:3
+/// VR presets, 3440x1440, or 16:10). These sizes need [`larp_ultrawide`]'s
+/// any-resolution patches, which this then starts with that size whatever the
+/// Ultrawide toggle says.
+fn unlisted_resolution(game_dir: Option<&Path>) -> Option<(u32, u32)> {
+    let text = std::env::var("LARP_RESOLUTION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| saved_resolution(game_dir))
+        .or_else(|| {
+            let vr_on = std::env::var("LARP_VR").is_ok_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+            });
+            vr_on.then(|| "2688x2496".to_owned())
+        })?;
     let (w, h) = larp_game::settings::output_choice(&text)?;
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
