@@ -650,7 +650,8 @@ mod sampler {
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
+            // At high frame rates the graph covers less than one second.
+            for &ms in self.minute.iter().rev() {
                 if sum >= RATE_OVER_MS {
                     break;
                 }

@@ -19,8 +19,8 @@ pub mod perf;
 mod painted;
 pub mod panels;
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,9 @@ pub enum Band {
     Title,
     /// The row the cursor is on.
     Selected,
+    /// A menu row with an inline track between two grid columns. The mark
+    /// is in 65,535ths of the track.
+    Slider { selected: bool, start: u16, end: u16, mark: u16 },
     /// A thin row with a line across.
     Rule,
     /// A bar graph across the row, oldest bar first, the newest against
@@ -233,6 +236,20 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
+/// F9 size relative to the monitor's text scale. At 96 DPI, 50% of the
+/// normal 0.75 scale would be below the renderer's 0.5 glyph scale floor.
+static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
+
+/// Resize the F9 panel on its next drawing, within 75% to 200%.
+pub fn ask_panel_scale(percent: u32) {
+    PANEL_PERCENT.store(percent.clamp(75, 200), Ordering::Relaxed);
+}
+
+/// The requested F9 size before fitting the panel to the output.
+pub fn panel_scale() -> u32 {
+    PANEL_PERCENT.load(Ordering::Relaxed)
+}
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
@@ -333,7 +350,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Slider { .. } => look.row,
     }
 }
 
@@ -359,6 +376,41 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
         s -= 1;
     }
     s
+}
+
+/// The pointer's fractional column on the settings slider row. During a
+/// drag keep tracking horizontally even if the pointer leaves the row.
+/// The cursor is normalized to the client area, which may stretch the output.
+pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) -> Option<f32> {
+    let slot = &SLOTS[Place::Middle as usize];
+    if !slot.shown.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    match &guard.as_ref()?.1 {
+        Content::Panel(panel) => slider_column(panel, output, cursor, dragging),
+        Content::Painted(_) => None,
+    }
+}
+
+fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], dragging: bool) -> Option<f32> {
+    let s = scale(panel, width, height);
+    if s == 0 {
+        return None;
+    }
+    let look = Look::menu(s);
+    let (w, h) = size(panel, &look);
+    let local = |v: f32, output, extent| (v * output as f32 - ((output - extent * s) / 2) as f32) / s as f32;
+    let y = local(y, height, h);
+    let mut at = top(panel, &look);
+    for row in &panel.rows {
+        let bottom = at + row_height(&row.band, &look);
+        if matches!(row.band, Band::Slider { .. }) && (dragging || (at as f32..bottom as f32).contains(&y)) {
+            return Some((local(x, width, w) - look.margin as f32) / CELL_W as f32);
+        }
+        at = bottom;
+    }
+    None
 }
 
 /// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
@@ -406,7 +458,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Selected | Band::Slider { selected: true, .. } => {
+                fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND)
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
@@ -446,7 +500,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain | Band::Head | Band::Slider { selected: false, .. } => {}
+        }
+        if let Band::Slider { start, end, mark, .. } = row.band {
+            let edge = |col| px(look.margin + u32::from(col) * CELL_W);
+            let (left, right) = (edge(start), edge(end));
+            let mid = y + rh / 2;
+            fill(left, px(mid - 2), right, px(mid + 2), RULE);
+            let x = left + (u64::from(right.saturating_sub(left)) * u64::from(mark) / u64::from(u16::MAX)) as u32;
+            fill(left, px(mid - 2), x, px(mid + 2), tone(Tone::Value));
+            fill(x.saturating_sub(px(3)), px(mid - 8), x + px(3), px(mid + 8), tone(Tone::Text));
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
@@ -479,8 +542,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
-            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-            let y1 = px(top + GLYPH_H * big).min(height);
+            // Sampling below uses the rounded origin. Rounding the far
+            // edge separately can lose the final partial column or row.
+            let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
+            let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                 for x in x0..x1 {
@@ -888,6 +953,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 }
 
+use copy::{Output as CornerOutput, Prepared, prepare_corner};
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::Mutex;
@@ -895,7 +962,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -912,20 +979,45 @@ mod copy {
         blend: bool,
     }
 
+    /// Both drawing paths key their uploads by the same snapshot. A size
+    /// change also prevents the worker from publishing an old F9 upload.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Output {
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        panel_percent: Option<u32>,
+    }
+
+    impl Output {
+        #[allow(dead_code)]
+        fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT) -> Self {
+            Self { width, height, format, panel_percent: (place == Place::Corner).then(super::panel_scale) }
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Prepared {
+        #[allow(dead_code)]
+        buffer: ID3D12Resource,
+        #[allow(dead_code)]
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        #[allow(dead_code)]
+        inset: u32,
+    }
+
     /// Between the corner's panel and the output's edges, before scaling.
     const CORNER_INSET: u32 = 16;
 
-    /// The scale the corner's panel is drawn at: the monitor's scale for
-    /// text (its DPI over 96) times how much the picture is stretched into
-    /// the window, so that the panel is as large on the screen as the
-    /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
-    /// are 18 pixels, a little above the system's own text. In eighths, so
-    /// that the panel's edges fall the same from one drawing to the next.
-    fn corner_scale(back_height: u32) -> f32 {
+    /// Account for monitor DPI and stretching the back buffer into the
+    /// window. Keep the original eighths at 100%. Sixteenths give exact
+    /// 75% and 125% steps at 96 DPI.
+    fn scale_for(dpi: u32, client_height: u32, back_height: u32, percent: u32) -> f32 {
         const AT_96_DPI: f32 = 0.75;
-        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+        let asked = percent as f32 / 100.0;
+        let steps = if percent == 100 { 8.0 } else { 16.0 };
+        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
@@ -938,6 +1030,76 @@ mod copy {
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,
         })
+    }
+
+    fn corner_look(panel: &Panel, output: Output) -> Option<Look> {
+        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
+        fit_corner(panel, output, dpi, client_height)
+    }
+
+    fn fit_corner(panel: &Panel, output: Output, dpi: u32, client_height: u32) -> Option<Look> {
+        let Output { width, height, panel_percent, .. } = output;
+        let at = |percent| scale_for(dpi, client_height, height, percent);
+        let mut look = Look::corner(at(panel_percent.unwrap_or(100)));
+        let (w, h) = size(panel, &look);
+        let fits = |look: Look| {
+            look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height
+        };
+        if fits(look) {
+            return Some(look);
+        }
+
+        // Only F9 can shrink. Try smaller presets first, then take smaller
+        // steps for tall panels on small outputs at high desktop DPI.
+        let requested = panel_percent?;
+        for percent in [150, 125, 100, 75] {
+            if percent < requested {
+                look = Look::corner(at(percent));
+                if fits(look) {
+                    return Some(look);
+                }
+            }
+        }
+        while look.scale > 0.5 {
+            look.scale -= 1.0 / 16.0;
+            if fits(look) {
+                return Some(look);
+            }
+        }
+        None
+    }
+
+    fn prepare(
+        host: &crate::host::Host,
+        picture: &Picture,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        inset: u32,
+    ) -> Option<Prepared> {
+        let pitch = (u64::from(picture.width) * texel.bytes() as u64)
+            .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: format,
+                Width: picture.width,
+                Height: picture.height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        // SAFETY: the new mapped buffer holds pitch bytes for each row.
+        unsafe { encode(picture, texel, data, pitch as usize) };
+        Some(Prepared { buffer, footprint, inset })
+    }
+
+    pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
+        let host = crate::host::host()?;
+        let format = output.format;
+        let look = corner_look(panel, output)?;
+        let picture = raster(panel, look);
+        prepare(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
     }
 
     /// Records into `list` the copies of the panels shown into `back` (in
@@ -1012,9 +1174,7 @@ mod copy {
                     (raster(panel, Look::menu(s)), 0)
                 }
                 Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                    let look = corner_look(panel, Output::new(place, width, height, format))?;
                     (raster(panel, look), look.px(CORNER_INSET))
                 }
             };
@@ -1104,7 +1264,7 @@ mod copy {
     /// sweet spot using `vr::hud_scale()` so it is easily readable inside the headset.
     fn vr_place(place: Place, panel: (u32, u32), output: (u32, u32), inset: u32) -> (u32, u32) {
         let s = crate::vr::hud_scale().clamp(0.50, 1.0);
-        let pad_x = ((output.0 as f32) * (1.0 - s) * 0.5).round() as u32;
+        let _pad_x = ((output.0 as f32) * (1.0 - s) * 0.5).round() as u32;
         let pad_y = ((output.1 as f32) * (1.0 - s) * 0.5).round() as u32;
         let max_x = output.0.saturating_sub(panel.0);
         let max_y = output.1.saturating_sub(panel.1);
