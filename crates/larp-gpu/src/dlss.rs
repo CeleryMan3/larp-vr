@@ -1982,10 +1982,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 None => (render, upscale, false),
             };
             let sr_wanted_render = if foveated_on { eval_render } else { wanted_render };
+            let sr_quality = if foveated_on {
+                let ratio = eval_render[0] as f32 / eval_output[0].max(1) as f32;
+                if ratio >= 0.98 { 5 } else { 2 }
+            } else {
+                request.quality
+            };
             let sr_request = FeatureRequest {
                 render: sr_wanted_render,
                 output: eval_output,
-                quality: request.quality,
+                quality: sr_quality,
                 auto_exposure,
                 packed: None,
                 foveated: foveated_on,
