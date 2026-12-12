@@ -1744,12 +1744,16 @@ pub(crate) fn present(
     if target.1 > 0
         && let Some(half_period) = crate::vr::fg_half_refresh_period()
     {
+        // In True Stereo (Synced Sequential / AER), 2 presents = 1 stereo pair (L+R),
+        // so pace each present to `half_period / 2` (`1 * display_period`) = exact
+        // half-refresh per eye instead of quarter-refresh.
+        let beat_period = if crate::vr::stereo_true() { half_period / 2 } else { half_period };
         let deadline = {
             let mut last = LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             match *last {
-                Some(prev) if now.duration_since(prev) < half_period => {
-                    let target_t = prev + half_period;
+                Some(prev) if now.duration_since(prev) < beat_period => {
+                    let target_t = prev + beat_period;
                     *last = Some(target_t);
                     Some(target_t)
                 }
