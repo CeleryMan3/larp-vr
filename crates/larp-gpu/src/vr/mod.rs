@@ -87,8 +87,8 @@ static CAM_FOV_DEG: AtomicU32 = AtomicU32::new(95);
 static HFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(0);
 /// Unused legacy atomic kept for API compatibility (Vertical FOV is controlled by `CAM_FOV_DEG`).
 static VFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(95);
-/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = True Stereo (AER), 3 = Synced Stereo (Non-AER).
-static STEREO_MODE: AtomicU32 = AtomicU32::new(0);
+/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = True Stereo (AER), 3 = Synced Stereo (Non-AER, default).
+static STEREO_MODE: AtomicU32 = AtomicU32::new(3);
 /// OFXR / VR Frame Reprojection mode:
 ///   0 = Auto (Depth3D Game-MV FG, Synced/AER DLSS-FG Optical Flow)
 ///   1 = DLSS-FG Optical Flow (OFA) — zero cross-eye MVs, pure per-eye RTX Optical Flow
@@ -524,7 +524,7 @@ pub fn active() -> bool {
                 Some(ref s) if s == "aer" || s == "true" || s == "geo" || s == "2" => 2u32,
                 Some(ref s) if s == "converged" || s == "1" => 1u32,
                 Some(ref s) if s == "parallel" || s == "0" => 0u32,
-                _ => u32::from(parse_bool_env("LARP_VR_CONVERGED", false)),
+                _ => if parse_bool_env("LARP_VR_CONVERGED", false) { 1u32 } else { 3u32 },
             };
             let head_gain = parse_f32_env("LARP_VR_HEAD_GAIN", 1.50, 0.25, 6.0);
             let atw_ms = parse_f32_env("LARP_VR_ATW_MS", 35.0, 0.0, 120.0);
