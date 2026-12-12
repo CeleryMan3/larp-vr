@@ -1660,7 +1660,7 @@ struct VrMailbox {
 unsafe impl Send for VrMailbox {}
 unsafe impl Sync for VrMailbox {}
 
-const COPY_SLOTS: usize = 5;
+const COPY_SLOTS: usize = 8;
 
 struct CopyRing {
     ring: [Option<ID3D12Resource>; COPY_SLOTS],
@@ -2147,7 +2147,7 @@ fn submit_frame_inner(
         let eye = raw_eye ^ usize::from(aer_swap_eyes());
         let mut aer = ring.mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
         aer[eye].push_back(frame_obj.clone());
-        while aer[eye].len() > 3 {
+        while aer[eye].len() > 6 {
             aer[eye].pop_front();
         }
     } else if !stereo_true() {

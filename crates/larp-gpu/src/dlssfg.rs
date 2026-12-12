@@ -561,7 +561,7 @@ struct Inputs {
 
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
-const COPY_SLOTS: usize = 6;
+const COPY_SLOTS: usize = 8;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, PartialEq, Eq)]
