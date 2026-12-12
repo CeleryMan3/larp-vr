@@ -1115,6 +1115,9 @@ struct Presenting {
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    /// Per-eye last present and smoothed eye-to-eye interval for True Stereo (AER / Synced Sequential).
+    eye_last: [Option<Instant>; 2],
+    eye_interval: [Duration; 2],
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1124,9 +1127,9 @@ struct Presenting {
     step: Duration,
     failures: u32,
     /// When the first generated picture of the current frame is ready on the GPU,
-    /// shift the waiting queue by the GPU generation time so `Generated` and `Kept`
+    /// shift that eye's waiting queue by the GPU generation time so `Generated` and `Kept`
     /// stay evenly spaced instead of bunching into short/long double-pulses.
-    anchor: Option<(u64, Instant)>,
+    anchor: Option<(u64, Instant, Option<usize>)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1158,6 +1161,8 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            eye_last: [None, None],
+            eye_interval: [Duration::from_micros(33_333), Duration::from_micros(33_333)],
             earlier: None,
             anew: [true, true],
             step: Duration::from_micros(33_333),
@@ -1246,7 +1251,7 @@ impl Presenting {
             Shown::Kept => (0u64, 1.0_f32),
             Shown::Generated(i) => {
                 let n = pictures.generated.len();
-                let step_ms = self.interval.as_secs_f32() * 1000.0;
+                let step_ms = if eye_opt.is_some() { self.eye_interval[eye] } else { self.interval }.as_secs_f32() * 1000.0;
                 let age = ((n - i) as f32 / (n + 1) as f32 * step_ms).round() as u64;
                 let frac = (i as f32 + 1.0) / (n as f32 + 1.0);
                 (age, frac)
@@ -1359,6 +1364,46 @@ impl Presenting {
                 }
             }
         }
+    }
+
+    /// Per-eye catch-up for True Stereo (Synced Sequential / AER): only flushes pending
+    /// frames belonging to `target_eye`, leaving the other eye's scheduled `Kept` intact
+    /// so Left and Right don't prematurely flush each other!
+    fn catch_up_eye(&mut self, host: &Host, target_eye: Option<usize>) {
+        let Some(eye) = target_eye else {
+            self.catch_up(host);
+            return;
+        };
+        if self.anchor.is_some_and(|(_, _, a_eye)| a_eye == Some(eye)) {
+            self.anchor = None;
+        }
+        let mut keep = VecDeque::with_capacity(self.waiting.len());
+        let mut flush = Vec::new();
+        while let Some(item) = self.waiting.pop_front() {
+            if item.2 == Some(eye) {
+                flush.push(item);
+            } else {
+                keep.push_back(item);
+            }
+        }
+        self.waiting = keep;
+        for (_, shown, eye_opt) in flush {
+            match shown {
+                Shown::Generated(_) => {
+                    DROPPED.fetch_add(1, Relaxed);
+                }
+                Shown::Kept => {
+                    LATE.fetch_add(1, Relaxed);
+                    self.show(host, Shown::Kept, eye_opt);
+                }
+            }
+        }
+    }
+
+    /// Inserts a waiting picture in timestamp order so `pacer()` always wakes for the earliest due frame.
+    fn enqueue_waiting(&mut self, at: Instant, shown: Shown, eye_opt: Option<usize>) {
+        let pos = self.waiting.iter().position(|(t, _, _)| *t > at).unwrap_or(self.waiting.len());
+        self.waiting.insert(pos, (at, shown, eye_opt));
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1744,12 +1789,16 @@ pub(crate) fn present(
     if target.1 > 0
         && let Some(half_period) = crate::vr::fg_half_refresh_period()
     {
+        // In True Stereo (Synced Sequential / AER), 2 presents = 1 stereo pair (L+R),
+        // so pace each present to `half_period / 2` (`1 * display_period`) = exact
+        // half-refresh per eye instead of quarter-refresh!
+        let beat_period = if crate::vr::stereo_true() { half_period / 2 } else { half_period };
         let deadline = {
             let mut last = LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             match *last {
-                Some(prev) if now.duration_since(prev) < half_period => {
-                    let target_t = prev + half_period;
+                Some(prev) if now.duration_since(prev) < beat_period => {
+                    let target_t = prev + beat_period;
                     *last = Some(target_t);
                     Some(target_t)
                 }
@@ -1789,8 +1838,6 @@ pub(crate) fn present(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
     // Even a present with no captured inputs must free finished slots.
     p.reap();
     p.window = (window, format);
@@ -1806,6 +1853,7 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        p.catch_up(host);
         counter.fetch_add(1, Relaxed);
         p.anew = [true, true];
         p.earlier = None;
@@ -1859,6 +1907,14 @@ pub(crate) fn present(
     let vr_true = crate::vr::active() && crate::vr::stereo_true();
     let eye = if vr_true { (view.near.to_bits() & 1) as usize } else { 0 };
     let eye_opt = vr_true.then_some(eye);
+    // Flush only this eye's waiting frame (never prematurely flushing the other eye in Synced Sequential!).
+    p.catch_up_eye(host, eye_opt);
+    if vr_true {
+        if let Some(last_eye) = p.eye_last[eye].replace(now) {
+            let eye_step = now.duration_since(last_eye).clamp(Duration::from_millis(8), Duration::from_millis(200));
+            p.eye_interval[eye] = (p.eye_interval[eye] + eye_step) / 2;
+        }
+    }
     let Some(pictures) = p.pictures_for(eye, size, format, each as usize, over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
@@ -2056,19 +2112,20 @@ pub(crate) fn present(
     p.show(host, Shown::Generated(0), eye_opt);
     // Anchor pacing to when the GPU finishes generating `Generated(0)` so
     // `Kept` follows by a full half-interval instead of bunching up!
-    p.anchor = pace_from_made().then_some((p.sent, now));
+    p.anchor = pace_from_made().then_some((p.sent, now, eye_opt));
+    let pace_interval = if vr_true { p.eye_interval[eye] } else { p.interval };
     let step = if let (Some(dp), Some(hp)) = (crate::vr::display_period(), crate::vr::fg_half_refresh_period())
         && each == 1
-        && p.interval <= hp + Duration::from_millis(4)
+        && pace_interval <= hp + Duration::from_millis(4)
     {
         dp
     } else {
-        p.interval / (each + 1)
+        pace_interval / (each + 1)
     };
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize), eye_opt));
+        p.enqueue_waiting(now + step * k, Shown::Generated(k as usize), eye_opt);
     }
-    p.waiting.push_back((now + step * each, Shown::Kept, eye_opt));
+    p.enqueue_waiting(now + step * each, Shown::Kept, eye_opt);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2596,19 +2653,23 @@ fn pacer() {
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut()
-            && let Some((value, since)) = p.anchor
+            && let Some((value, since, anchor_eye)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
-            let most = anchor_wait_cap(p.interval, each);
+            let base_interval = anchor_eye.map_or(p.interval, |e| p.eye_interval[e]);
+            let most = anchor_wait_cap(base_interval, each);
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
-                for (at, _, _) in p.waiting.iter_mut() {
-                    *at += shift;
+                for (at, _, e) in p.waiting.iter_mut() {
+                    if anchor_eye.is_none() || *e == anchor_eye {
+                        *at += shift;
+                    }
                 }
+                p.waiting.make_contiguous().sort_by_key(|(at, _, _)| *at);
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
