@@ -657,14 +657,15 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
+            let eye_div = if crate::vr::active() && crate::vr::stereo_true() { 2.0f32 } else { 1.0f32 };
             let (each, _, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
+                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each) / f64::from(eye_div))
             } else {
                 match (self.presents.front(), self.presents.back()) {
                     (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64() / f64::from(eye_div))
                     }
                     _ => None,
                 }
@@ -672,7 +673,7 @@ mod sampler {
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let rate = format!("{:.0}", (n as f32 * 1000.0 / sum) / eye_div);
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
@@ -682,7 +683,7 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                head.push(right(format!("{:.1} ms", (sum / n as f32) * eye_div), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
@@ -714,9 +715,9 @@ mod sampler {
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
-                rows.push(line("1% low", rate_and_time(one), Tone::Value));
-                rows.push(line("0.1% low", rate_and_time(tenth), Tone::Value));
-                rows.push(line("longest", rate_and_time(longest), Tone::Dim));
+                rows.push(line("1% low", rate_and_time(one * eye_div), Tone::Value));
+                rows.push(line("0.1% low", rate_and_time(tenth * eye_div), Tone::Value));
+                rows.push(line("longest", rate_and_time(longest * eye_div), Tone::Dim));
             } else {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
