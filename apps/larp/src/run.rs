@@ -472,14 +472,10 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
         ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
     } else if setting.eq_ignore_ascii_case("histories") {
         ("LARP_TITLE_DENOISERS=histories", &[build.denoiser_histories])
-    } else if setting.is_empty() && larp_gpu::vr::active() {
-        // In PCVR, apply ONLY the 3 reflection-history patches (`..3`, stopping cross-eye
-        // reflection ghosting on water/glass/edges) and keep the title's GI temporal denoiser
-        // intact (patching `GI: camera cut each frame` [3] resets 1-spp RTGI every frame,
-        // causing indoor shadows to boil and jump wildly!).
-        let refl_hist = &build.denoiser_histories[..build.denoiser_histories.len().min(3)];
-        ("VR stereo (reflection denoiser_histories)", &[refl_hist])
     } else {
+        // Keep both GI and reflection temporal denoisers intact in VR: forcing
+        // `denoiser_histories` (history length = 1 + camera cut each frame) leaves
+        // water and glass with raw 1-spp checkerboard/dark reflection artifacts.
         ("", &[])
     };
     let mut patched = 0usize;

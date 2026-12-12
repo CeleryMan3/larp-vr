@@ -1552,9 +1552,12 @@ fn evaluate_ngx_dlss(
         map.set_f32(c"DLSSG.MvecScaleX", 0.0);
         map.set_f32(c"DLSSG.MvecScaleY", 0.0);
     } else {
+        // NGX DLSS-G expects normalized UV-space motion vector scale (matching Streamline's
+        // `constants.mvec_scale` below: upscaler pixel scale divided by motion-vector texture
+        // dimensions). Passing un-normalized `1.0` multiplied MVs by ~2560x in Synced Sequential!
         let scale = |s: f32| if s == 0.0 { 1.0 } else { s };
-        map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-        map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+        map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32);
+        map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32);
     }
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
