@@ -89,6 +89,10 @@ if not defined LARP_FSR_PATH (
     if exist "%LARP_DIR%\fsr" set "LARP_FSR_PATH=%LARP_DIR%\fsr"
 )
 
+:: Keep saves and settings.ini in %LOCALAPPDATA%\larp\data even if the game/launcher folder
+:: already has an unrelated "Data" subfolder (prevents VODKA v0.7.0 portable-dir hijack).
+if not defined LARP_DATA_DIR set "LARP_DATA_DIR=%LOCALAPPDATA%\larp\data"
+
 :: Prevent the title's 30s hang watchdog from killing first-time shader compilation
 if not defined LARP_TITLE_WATCHDOG set "LARP_TITLE_WATCHDOG=0"
 
