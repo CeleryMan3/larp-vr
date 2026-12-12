@@ -3120,10 +3120,11 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         if (abs(cache.z - d_left_exp) < d_tol && all(isfinite(cache.xy))) {
             mv_obj_px = cache.xy;
         } else {
-            // 3-tap horizontal rim fallback for moving foreground silhouettes occluded by 1-2 px in Left eye.
-            const int offsets[3] = { -1, 1, -2 };
+            // 6-tap depth-gated horizontal rim fallback for close indoor moving foreground
+            // silhouettes occluded by 1-4 px in Left eye.
+            const int offsets[6] = { -1, 1, -2, 2, -4, 4 };
             [unroll]
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 6; i++) {
                 int2 np = int2(clamp(lp.x + offsets[i], 0, (int)ren_w - 1), lp.y);
                 float4 nc = src_aux.Load(int3(np, 0));
                 if (abs(nc.z - d_left_exp) < d_tol && all(isfinite(nc.xy))) {

@@ -529,6 +529,17 @@ pub fn load(path: PathBuf) {
                 }
             }
         }
+        // Disable the title's built-in motion blur by default in VR: in Synced Sequential Stereo
+        // the raw cross-eye motion vectors carry 15-60 px horizontal IPD shifts on close indoor
+        // objects, causing severe horizontal ghosting/smearing on indoor edges even when standing still!
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == "motion_blur") {
+            if o.env.is_none() && o.wanted.is_none() {
+                if let Some(idx) = o.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case("off")) {
+                    o.wanted = Some(idx);
+                    o.running = Some(idx);
+                }
+            }
+        }
     }
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
