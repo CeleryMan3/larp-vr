@@ -100,29 +100,29 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::StereoMode,
     VrRow::OfxrMode,
     VrRow::FoveatedDlss,
+    VrRow::DlssNr,
     VrRow::Vrs,
     VrRow::RayTracing,
+    VrRow::TimeOfDay,
+    VrRow::PerfOverlay,
     VrRow::Fov,
     VrRow::MotionControls,
+    VrRow::DpadMod,
     VrRow::Recenter,
     VrRow::WorldScale,
     VrRow::HudScale,
-    VrRow::PerfOverlay,
+    VrRow::Sharpening,
+    VrRow::ContentFilter,
+    VrRow::NoNudity,
 ];
 
 const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::ConsoleProfile,
     VrRow::FgHalfLock,
-    VrRow::DlssNr,
     VrRow::RtHistoryFix,
     VrRow::RtReflHistory,
-    VrRow::DpadMod,
-    VrRow::Sharpening,
     VrRow::EdgeFade,
     VrRow::ThrottleMirror,
-    VrRow::TimeOfDay,
-    VrRow::ContentFilter,
-    VrRow::NoNudity,
 ];
 
 fn vr_rows_for(page: usize) -> &'static [VrRow] {
