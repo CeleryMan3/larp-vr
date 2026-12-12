@@ -49,7 +49,8 @@ const EFFECT_ROWS: usize = 2;
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
 const VR_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
+const VR_ADV_PAGE: usize = 4;
+const PAGE_COUNT: usize = 5;
 
 const VR_VFOV_CLAMP_STEPS: &[u32] = &[105, 100, 95, 90, 85, 80, 75, 70, 65, 0];
 const VR_SCALE_STEPS: &[f32] = &[0.50, 0.75, 0.85, 1.00, 1.15, 1.25, 1.50, 2.00];
@@ -95,31 +96,38 @@ enum VrRow {
 const VR_ROWS: &[VrRow] = &[
     VrRow::FirstPerson,
     VrRow::DisplayMode,
-    VrRow::ConsoleProfile,
     VrRow::Resolution,
     VrRow::StereoMode,
     VrRow::OfxrMode,
-    VrRow::FgHalfLock,
     VrRow::FoveatedDlss,
-    VrRow::DlssNr,
     VrRow::Vrs,
     VrRow::RayTracing,
-    VrRow::RtHistoryFix,
-    VrRow::RtReflHistory,
-    VrRow::TimeOfDay,
-    VrRow::PerfOverlay,
     VrRow::Fov,
     VrRow::MotionControls,
-    VrRow::DpadMod,
     VrRow::Recenter,
     VrRow::WorldScale,
     VrRow::HudScale,
+    VrRow::PerfOverlay,
+];
+
+const VR_ADV_ROWS: &[VrRow] = &[
+    VrRow::ConsoleProfile,
+    VrRow::FgHalfLock,
+    VrRow::DlssNr,
+    VrRow::RtHistoryFix,
+    VrRow::RtReflHistory,
+    VrRow::DpadMod,
     VrRow::Sharpening,
     VrRow::EdgeFade,
     VrRow::ThrottleMirror,
+    VrRow::TimeOfDay,
     VrRow::ContentFilter,
     VrRow::NoNudity,
 ];
+
+fn vr_rows_for(page: usize) -> &'static [VrRow] {
+    if page == VR_ADV_PAGE { VR_ADV_ROWS } else { VR_ROWS }
+}
 
 fn resolution_opt(s: &State) -> Option<usize> {
     s.opts.iter().position(|o| o.def.key == "resolution")
@@ -916,9 +924,10 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
-fn act_on_vr(s: &mut State, act: u32) {
-    let at = s.menu.cursor[VR_PAGE].min(VR_ROWS.len().saturating_sub(1));
-    let row = VR_ROWS[at];
+fn act_on_vr(s: &mut State, page: usize, act: u32) {
+    let vr_rows = vr_rows_for(page);
+    let at = s.menu.cursor[page].min(vr_rows.len().saturating_sub(1));
+    let row = vr_rows[at];
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = vr_choices(s, row).len().max(1);
@@ -935,9 +944,9 @@ fn act_on_vr(s: &mut State, act: u32) {
         return;
     }
     if act & UP != 0 {
-        s.menu.cursor[VR_PAGE] = (at + VR_ROWS.len() - 1) % VR_ROWS.len();
+        s.menu.cursor[page] = (at + vr_rows.len() - 1) % vr_rows.len();
     } else if act & DOWN != 0 {
-        s.menu.cursor[VR_PAGE] = (at + 1) % VR_ROWS.len();
+        s.menu.cursor[page] = (at + 1) % vr_rows.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
         s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
@@ -969,8 +978,8 @@ fn act_on(s: &mut State, act: u32) {
         act_on_controls(s, act);
         return;
     }
-    if page == VR_PAGE {
-        act_on_vr(s, act);
+    if page == VR_PAGE || page == VR_ADV_PAGE {
+        act_on_vr(s, page, act);
         return;
     }
     let list = on_page(s, page);
@@ -1120,8 +1129,8 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 36;
-    for (i, name) in ["Picture", "Untested", "Controls", "VR"].iter().enumerate() {
+    let mut column = 28;
+    for (i, name) in ["Picture", "Untested", "Controls", "VR", "VR Adv"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -1306,21 +1315,27 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
-fn show_vr(s: &State) {
-    let at = s.menu.cursor[VR_PAGE].min(VR_ROWS.len().saturating_sub(1));
-    let top = s.menu.top[VR_PAGE];
+fn show_vr(s: &State, page: usize) {
+    let vr_rows = vr_rows_for(page);
+    let at = s.menu.cursor[page].min(vr_rows.len().saturating_sub(1));
+    let top = s.menu.top[page];
     let mut rows = Vec::new();
-    rows.push(title_bar(VR_PAGE));
+    rows.push(title_bar(page));
+    let subtitle = if page == VR_ADV_PAGE {
+        "Advanced PCVR settings (auto-saved to vr_settings.ini)."
+    } else {
+        "Live PCVR settings (auto-saved to vr_settings.ini)."
+    };
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Live PCVR settings (auto-saved to vr_settings.ini).", Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, VR_ROWS.len()), Tone::Dim),
+            span(1, subtitle, Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, vr_rows.len()), Tone::Dim),
         ],
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
-        let Some(&item) = VR_ROWS.get(top + slot) else {
+        let Some(&item) = vr_rows.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
@@ -1338,14 +1353,14 @@ fn show_vr(s: &State) {
             spans.push(span(VALUE_AT, txt.to_owned(), Tone::Value));
         }
         let (when_txt, when_tone) = match item {
-            VrRow::Resolution | VrRow::ConsoleProfile => ("restart", Tone::Dim),
+            VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory => ("restart", Tone::Dim),
             _ => ("now", Tone::Now),
         };
         spans.push(span(WHEN_AT, when_txt, when_tone));
         rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
     }
     rows.push(rule());
-    let about_text = VR_ROWS.get(at).map_or("", |&item| vr_row_meta(item).1);
+    let about_text = vr_rows.get(at).map_or("", |&item| vr_row_meta(item).1);
     let mut about = wrap(about_text, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
@@ -1371,8 +1386,8 @@ fn show(s: &mut State) {
         show_controls(s);
         return;
     }
-    if page == VR_PAGE {
-        show_vr(s);
+    if page == VR_PAGE || page == VR_ADV_PAGE {
+        show_vr(s, page);
         return;
     }
     let list = on_page(s, page);
