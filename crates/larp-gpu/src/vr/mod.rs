@@ -108,7 +108,7 @@ static SIX_DOF: AtomicBool = AtomicBool::new(true);       // true = in-engine 6D
 static MOTION_CONTROLS: AtomicBool = AtomicBool::new(true); // true = gun aim + fist punch motion controls
 static CONTENT_FILTER: AtomicBool = AtomicBool::new(false); // true = real-time profanity audio filter
 static NO_NUDITY: AtomicBool = AtomicBool::new(false);      // true = in-engine CERO/JP+SA modesty filter
-static HUD_SCALE_X100: AtomicU32 = AtomicU32::new(68);      // 0.68x HUD scale pulls UI elements toward FOV center
+static HUD_SCALE_X100: AtomicU32 = AtomicU32::new(50);      // 0.50x HUD scale pulls UI elements toward FOV center
 static THROTTLE_DESKTOP_MIRROR: AtomicBool = AtomicBool::new(true); // throttle desktop mirror to 2Hz in VR to save GPU copy + DWM
 static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 /// CheekyFoveated DLSS center subrect percentage (`100` = Off / Full, `75` = Quality, `65` = Balanced, `55` = Perf, `45` = Aggressive, `35` = Ultra, `25` = Extreme).
@@ -331,9 +331,11 @@ static POSE_HISTORY: Mutex<std::collections::VecDeque<(u64, XrQuaternionf)>> =
 static VR_CONSOLE_PROFILE: AtomicU32 = AtomicU32::new(0);
 /// VR D-Pad & Menu modifier choice (`0 = Thumbrest`, `1 = A + B Touch`, `2 = Both`).
 static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
-/// Lock real game frames to `refresh_rate / 2` (exact `2 * predictedDisplayPeriod`) when DLSS-FG
-/// is active in VR, matching external OXFR / ASW 1:1 cadence without 3:2 pulldown judder.
-static VR_FG_HALF_LOCK: AtomicBool = AtomicBool::new(true);
+/// Refresh-divider FPS lock (F10 -> VR Adv): real game frames paced to the headset's live
+/// refresh (`predictedDisplayPeriod`, any rate: 72/80/90/96/100/120/144 Hz...) divided by this.
+/// `0` = Off, `1` = 1/2 refresh (default; 2x frame generation or ASW fills the rest),
+/// `2` = 1/3 refresh (3x frame generation, e.g. OFXR Bridge).
+static VR_FPS_LOCK: AtomicU32 = AtomicU32::new(1);
 /// Live OpenXR `predictedDisplayPeriod` in nanoseconds (e.g. `13_888_900` = 72 Hz, `11_111_111` = 90 Hz).
 static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
 /// RT denoiser history fix for True Stereo (AER / Synced), applied at start (needs a restart):
@@ -376,12 +378,17 @@ pub fn dpad_mod_active(right_thumbrest: bool, a_touch: bool, b_touch: bool) -> b
     }
 }
 
-pub fn fg_half_refresh_lock() -> bool {
-    VR_FG_HALF_LOCK.load(Ordering::Relaxed)
+pub fn fps_lock_mode() -> u32 {
+    VR_FPS_LOCK.load(Ordering::Relaxed)
 }
 
-pub fn set_fg_half_refresh_lock(on: bool) {
-    VR_FG_HALF_LOCK.store(on, Ordering::Relaxed);
+pub fn set_fps_lock_mode(m: u32) {
+    VR_FPS_LOCK.store(m.min(2), Ordering::Relaxed);
+}
+
+/// The headset's live refresh rate in Hz, once OpenXR has reported a display period.
+pub fn display_hz() -> Option<f32> {
+    display_period().map(|p| 1.0 / p.as_secs_f32())
 }
 
 /// Selectable RT reflection history lengths (`F10 -> VR`); `0` = game default.
@@ -455,11 +462,17 @@ pub(crate) fn display_period() -> Option<std::time::Duration> {
     (ns >= 5_000_000 && ns <= 25_000_000).then(|| std::time::Duration::from_nanos(ns))
 }
 
-pub(crate) fn fg_half_refresh_period() -> Option<std::time::Duration> {
-    if !active() || !fg_half_refresh_lock() {
+/// One real game frame's period under the FPS lock (`display_period * 2` or `* 3`), if on.
+pub(crate) fn fps_lock_period() -> Option<std::time::Duration> {
+    if !active() {
         return None;
     }
-    display_period().map(|p| p * 2)
+    let div = match fps_lock_mode() {
+        1 => 2,
+        2 => 3,
+        _ => return None,
+    };
+    display_period().map(|p| p * div)
 }
 
 /// Reads `console_profile` from `vr_settings.ini` at boot before the title starts.
@@ -688,7 +701,7 @@ pub fn save_settings() {
          perf_overlay = {}\n\
          console_profile = {}\n\
          dpad_mod = {}\n\
-         fg_half_lock = {}\n\
+         fps_lock = {}\n\
          rt_history_fix = {}\n\
          rt_refl_history = {}\n\
          aim_eye = {}\n\
@@ -723,7 +736,7 @@ pub fn save_settings() {
         crate::overlay::perf::size() as u32,
         console_profile(),
         dpad_mod_mode(),
-        u8::from(fg_half_refresh_lock()),
+        fps_lock_mode(),
         rt_history_fix(),
         rt_refl_history(),
         aim_eye(),
@@ -789,8 +802,13 @@ fn load_saved_settings() {
                 set_dpad_mod_mode(n);
                 loaded += 1;
             },
+            // Older builds saved an on/off half-refresh lock: on = 1/2, off = Off.
             "fg_half_lock" => {
-                set_fg_half_refresh_lock(b);
+                set_fps_lock_mode(u32::from(b));
+                loaded += 1;
+            },
+            "fps_lock" => if let Ok(n) = val.parse::<u32>() {
+                set_fps_lock_mode(n);
                 loaded += 1;
             },
             "rt_history_fix" => if let Ok(n) = val.parse::<u32>() {

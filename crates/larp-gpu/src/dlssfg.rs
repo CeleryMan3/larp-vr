@@ -1736,18 +1736,15 @@ pub(crate) fn present(
     } else if crate::streamline::active() && let Some(side) = held(&SL_SIDE).as_mut() {
         side.reap();
     }
-    // VR Half-Refresh Lock (OXFR-style pacing): when DLSS-FG is active in VR and the game
-    // renders faster than `refresh_rate / 2`, pace real presents to exact `2 * display_period`
-    // BEFORE locking `PRESENTING` so `pacer()` can freely flip the previous frame's `Kept` at
-    // the exact midpoint (`1 * display_period`), eliminating 3:2 pulldown micro-judder!
+    // VR FPS lock (OXFR-style pacing), with or without frame generation: when the game renders
+    // faster than `refresh / N` (N = 2 or 3, F10 -> VR Adv), pace real presents to exact
+    // `N * display_period` of the headset's live refresh BEFORE locking `PRESENTING`, so
+    // `pacer()` can flip the generated frames on the refresh grid with no pulldown judder.
     static LAST_VR_FG_BEAT: Mutex<Option<Instant>> = Mutex::new(None);
-    if target.1 > 0
-        && let Some(half_period) = crate::vr::fg_half_refresh_period()
-    {
+    if let Some(lock_period) = crate::vr::fps_lock_period() {
         // In True Stereo (Synced Sequential / AER), 2 presents = 1 stereo pair (L+R),
-        // so pace each present to `half_period / 2` (`1 * display_period`) = exact
-        // half-refresh per eye instead of quarter-refresh.
-        let beat_period = if crate::vr::stereo_true() { half_period / 2 } else { half_period };
+        // so each present gets half the period: the pair keeps the locked rate per eye.
+        let beat_period = if crate::vr::stereo_true() { lock_period / 2 } else { lock_period };
         let deadline = {
             let mut last = LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -2061,9 +2058,12 @@ pub(crate) fn present(
     // Anchor pacing to when the GPU finishes generating `Generated(0)` so
     // `Kept` follows by a full half-interval instead of bunching up!
     p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = if let (Some(dp), Some(hp)) = (crate::vr::display_period(), crate::vr::fg_half_refresh_period())
-        && each == 1
-        && p.interval <= hp + Duration::from_millis(4)
+    // Under the FPS lock, a frame plus its generated ones fill exactly `N` refreshes when
+    // `each + 1 == N` (2x FG at 1/2, 3x FG at 1/3): put each one on its own refresh.
+    let step = if let (Some(dp), Some(lp)) = (crate::vr::display_period(), crate::vr::fps_lock_period())
+        && each >= 1
+        && (lp.as_nanos() as u64) == (dp.as_nanos() as u64) * (u64::from(each) + 1)
+        && p.interval <= lp + Duration::from_millis(4)
     {
         dp
     } else {
