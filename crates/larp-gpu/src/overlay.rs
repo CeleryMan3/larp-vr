@@ -1263,7 +1263,7 @@ mod copy {
     /// Positions a HUD panel (`Corner` performance overlay or `Top` banner) inside the VR FOV
     /// sweet spot using `vr::hud_scale()` so it is easily readable inside the headset.
     fn vr_place(place: Place, panel: (u32, u32), output: (u32, u32), inset: u32) -> (u32, u32) {
-        let s = crate::vr::hud_scale().clamp(0.50, 1.0);
+        let s = crate::vr::hud_scale().clamp(0.30, 1.0);
         let _pad_x = ((output.0 as f32) * (1.0 - s) * 0.5).round() as u32;
         let pad_y = ((output.1 as f32) * (1.0 - s) * 0.5).round() as u32;
         let max_x = output.0.saturating_sub(panel.0);

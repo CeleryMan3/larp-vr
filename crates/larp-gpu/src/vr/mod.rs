@@ -349,7 +349,8 @@ static AIM_EYE: AtomicU32 = AtomicU32::new(1);
 /// Left trigger held (aim down sights), from the merged gamepad / VR controller pad.
 static ADS_HELD: AtomicBool = AtomicBool::new(false);
 /// VR hand markers (VIVR M3a): a sphere at each tracked controller and a short pointer on the right.
-static HAND_MARKERS: AtomicBool = AtomicBool::new(true);
+/// Off by default (F10 -> VR -> VR Hand Markers).
+static HAND_MARKERS: AtomicBool = AtomicBool::new(false);
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
@@ -1131,7 +1132,7 @@ pub fn hud_scale() -> f32 {
     HUD_SCALE_X100.load(Ordering::Relaxed) as f32 * 0.01
 }
 pub fn set_hud_scale(s: f32) {
-    HUD_SCALE_X100.store((s.clamp(0.45, 1.00) * 100.0).round() as u32, Ordering::Relaxed);
+    HUD_SCALE_X100.store((s.clamp(0.30, 1.00) * 100.0).round() as u32, Ordering::Relaxed);
 }
 pub fn six_dof_offset() -> [f32; 3] {
     if !head_tracking_live() || !six_dof() {
