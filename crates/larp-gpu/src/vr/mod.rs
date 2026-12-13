@@ -338,9 +338,6 @@ static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
 static VR_FPS_LOCK: AtomicU32 = AtomicU32::new(1);
 /// Live OpenXR `predictedDisplayPeriod` in nanoseconds (e.g. `13_888_900` = 72 Hz, `11_111_111` = 90 Hz).
 static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
-/// When the worker's last `xrWaitFrame` returned (ns since `START_INSTANT`, 0 = none yet):
-/// the phase of the headset's frame grid, which the FPS lock snaps the title's frames to.
-static VSYNC_ANCHOR_NS: AtomicU64 = AtomicU64::new(0);
 /// RT denoiser history fix for True Stereo (AER / Synced), applied at start (needs a restart):
 /// `0` = Off (game default), `1` = Reflections only (GI history kept), `2` = Reflections + GI
 /// (GI history reset every frame: stops GI ghosting but makes RT shadows grainy).
@@ -475,12 +472,6 @@ pub fn set_rt_refl_history(frames: u32) {
 pub(crate) fn display_period() -> Option<std::time::Duration> {
     let ns = DISPLAY_PERIOD_NS.load(Ordering::Relaxed);
     (ns >= 5_000_000 && ns <= 25_000_000).then(|| std::time::Duration::from_nanos(ns))
-}
-
-/// The headset frame grid's phase: the instant the worker's last `xrWaitFrame` returned.
-pub(crate) fn vsync_anchor() -> Option<std::time::Instant> {
-    let ns = VSYNC_ANCHOR_NS.load(Ordering::Relaxed);
-    (ns != 0).then(|| *START_INSTANT.get_or_init(std::time::Instant::now) + std::time::Duration::from_nanos(ns))
 }
 
 /// One real game frame's period under the FPS lock (`display_period * 2` or `* 3`), if on.
@@ -2408,11 +2399,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         recenter_was_down = down;
 
         let frame = match xr.begin_frame() {
-            Ok(Some(f)) => {
-                let since = START_INSTANT.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
-                VSYNC_ANCHOR_NS.store(since.max(1), Ordering::Relaxed);
-                f
-            }
+            Ok(Some(f)) => f,
             Ok(None) => {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
