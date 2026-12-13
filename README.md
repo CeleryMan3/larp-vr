@@ -1,10 +1,23 @@
-# LarpCity VR (`larp-vr`) — Standalone PCVR Mod
+# LarpCity VR 0.9.6 — Standalone PCVR Mod (community fork of `larp-vr`)
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on **[VODKA (`skuza-oss/vodka` v0.7.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr) v0.9.5**, which runs on **[VODKA (`skuza-oss/vodka` v0.7.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and was inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+
+This fork keeps everything in larp-vr v0.9.5 and adds the motion-aim, hand-marker and aiming-eye changes listed below.
 
 > **No original game files are included.** Supply your own game files (`Game` folder). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
 
 ---
+
+## What's new in LarpCity VR 0.9.6 (on top of larp-vr v0.9.5)
+
+- **Fix: the player crouched when you moved the controllers.** The motion "fist punch" pressed B on every fast hand movement, and B crouches on the default layout. The punch is removed; B now comes only from the controller's own B button.
+- **Motion aim follows your hand (LT only).** With F10 → VR → Motion Controls on, aiming with the controller works only while LT is held. About 0.1 s after you press LT, the character's aim turns to where the right controller points, then keeps following it on every game frame. It no longer starts at the centre of the view, so the gun, the reticle and the hand markers line up.
+- **Fix: the first-person view slowly drifted a few degrees in yaw from the headset.** A thumb resting on a VR stick briefly counted as a stick turn, and the body's catch-up turn leaked into the view on those frames. Releasing LT also snapped the view to where the gun had turned. Stick turns now need a clear push (on at 30 %, off at 15 %), and the view stays where it was when you release LT.
+- **New: Aiming Eye** (F10 → VR, default `Right Eye`). In Depth 3D, first person, while you hold LT, one eye sees the game's own camera, so iron sights and red dots line up with the target, like aiming with your dominant eye. `Off` keeps both eyes symmetric. It has no effect in True Stereo (Synced / AER). *(Idea from VIVR.)*
+- **New: VR Hand Markers** (F10 → VR, default `On`). A small sphere is drawn at each tracked controller, plus a 15 cm pointer along the right hand's aim. While your hands move, each headset refresh is re-warped, so turn it off if it costs FPS. *(Idea from VIVR's PS VR2 Sense markers.)*
+
+---
+
 
 ## Quick Start (Standalone — Only the Game Files Needed)
 
@@ -68,7 +81,7 @@ Requires Rust (`rust-toolchain.toml`), Visual Studio Build Tools, and Windows SD
 
 ```powershell
 cargo build --release -p larp
-powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.5
+powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.6
 ```
 
 See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scripts.
@@ -76,7 +89,22 @@ See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scri
 ---
 
 ## Credits
+- **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr)** — the standalone PCVR mod this fork is based on (v0.9.5).
 - **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** & **[LarpCity (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
-- **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline.
+- **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline; the aiming-eye and hand-marker ideas in 0.9.6. Thanks also to its forks: [zcoppola/vivr](https://github.com/zcoppola/vivr), [ytc44/vivr](https://github.com/ytc44/vivr), [shehbajdhillon/vivr](https://github.com/shehbajdhillon/vivr), [alxxqzz/vivr](https://github.com/alxxqzz/vivr), [Gaijin81/vivr](https://github.com/Gaijin81/vivr), [esp1esp1/vivr](https://github.com/esp1esp1/vivr), [mattymattmattmatt/VRVI](https://github.com/mattymattmattmatt/VRVI), [mtp-24/vivr](https://github.com/mtp-24/vivr), and [Joehoehoepi/vivr](https://github.com/Joehoehoepi/vivr).
 - **[Rivas1985 (`Rivas1985/larp-vr`)](https://github.com/Rivas1985/larp-vr)** — Tunable **RT Stereo History Fix** and **RT Reflection History** (`F10 → VR Adv`) controls and startup reflection-history inspection.
 - **[kagian2 (`kagian2/larp-vr`)](https://github.com/kagian2/larp-vr)** — Halo-free epipolar disocclusion search, 2×2 nearest-depth filtering, and adaptive footprint supersampling for Depth 3D stereo warp.
+- Everyone who contributed pull requests, translations and bug reports to these projects, and the community behind LarpCity's many forks.
+
+---
+
+## Em português
+
+**LarpCity VR 0.9.6** é um fork do larp-vr v0.9.5 (que já usa o VODKA v0.7.0). Em relação ao original, ele:
+
+- remove o soco por movimento, que fazia o personagem se abaixar;
+- faz a mira pelo controle funcionar só com LT, alinhada ao controle direito cerca de 0,1 s depois de apertar;
+- corrige o desvio de alguns graus na visão em primeira pessoa;
+- adiciona o **Aiming Eye** (olho dominante na mira, no Depth 3D) e os **marcadores das mãos**.
+
+Para atualizar uma pasta antiga, troque o `larp.exe` **e** a pasta `shader-replace` inteira.
