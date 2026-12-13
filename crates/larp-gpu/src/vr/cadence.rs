@@ -9,6 +9,19 @@ pub(crate) fn shown_fps() -> Option<f64> {
     (super::afw_fg_selected() && fps != 0).then_some(fps as f64 / 100.0)
 }
 
+// Reserve just the refresh after a midpoint for its real endpoint.
+// A missed display deadline or multiple new copies means we should catch up.
+pub(super) fn endpoint_due(
+    midpoint: i64,
+    display: i64,
+    period: u64,
+    last: u64,
+    newest: u64,
+) -> bool {
+    let dt = display.saturating_sub(midpoint);
+    dt > 0 && (dt as u64) < period + period / 2 && newest.checked_sub(last) == Some(1)
+}
+
 #[derive(Default)]
 pub(super) struct Meter {
     start: Option<u64>,
@@ -88,6 +101,29 @@ pub(crate) fn simulate_72hz() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_copies_keep_even_motion() {
+        for period in [13_888_889i64, 11_111_111] {
+            let mut last = 0;
+            let mut previous = None;
+            for (tick, newest) in [0, 0, 1, 2, 2, 2, 3, 4, 4, 4, 5, 5].into_iter().enumerate() {
+                let now = tick as i64 * period;
+                let hold =
+                    previous.is_some_and(|t| endpoint_due(t, now, period as u64, last, newest));
+                let selected = if hold { last } else { newest };
+                let generated = selected != last;
+                let position = selected * 2 - u64::from(generated);
+                assert_eq!(position, tick.saturating_sub(1) as u64);
+                previous = generated.then_some(now);
+                last = selected;
+            }
+            assert!(!endpoint_due(0, period * 2, period as u64, 1, 2));
+            assert!(!endpoint_due(0, period, period as u64, 1, 3));
+            assert!(!endpoint_due(0, period, period as u64, 1, 1));
+            assert!(!endpoint_due(period, 0, period as u64, 1, 2));
+        }
+    }
+
     #[test]
     fn refresh_and_skips() {
         let mut period = Period::default();

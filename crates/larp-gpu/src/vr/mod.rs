@@ -2415,7 +2415,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut post_frames = 0u64;
     let mut period = cadence::Period::default();
     let mut meter = cadence::Meter::default();
-    let mut last_midpoint = false;
+    let mut midpoint_time = None;
+    let mut deferred = 0u32;
+    let mut repeated_real = 0u32;
     let mut prev_asw_left: Option<(u64, [f32; 3])> = None;
     let mut smooth_asw_vel: [f32; 3] = [0.0; 3];
     let mut recenter_level_frames: u32 = 0;
@@ -2907,15 +2909,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 gpu_inputs.clear();
             }
             mailbox.active_slot.store(u32::MAX, Ordering::Release);
-            mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
-            mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
+            // Keep both source slots protected until the endpoint decision below.
+            if midpoint_time.is_none() {
+                mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
+                mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
+            }
         }
 
         let post_selected = afw_fg_selected();
         if !post_selected && gpu_inputs.is_empty() && post.has_resources() {
             meter.publish(elapsed_ms(), None);
             post = Default::default();
-            last_midpoint = false;
         }
         // Snapshot latest ALREADY-COMPLETED game frame(s) so `vr_queue` NEVER stalls waiting on
         // the title's 25-40 ms main graphics queue! Every 72/90Hz OpenXR frame finishes in < 0.5 ms!
@@ -2928,10 +2932,30 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             q.iter().rev().find(|f| f.fence_val <= copy_done).cloned().or_else(|| q.front().cloned())
         };
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
+        let previous_midpoint = midpoint_time.take();
         let mut afw_old = None;
         let aer_pair = if use_aer {
             let mut g = mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
-            let (ready_l, ready_r) = if stereo_synced() {
+            // pick_ready leaves the selected pair at the queue fronts. When the
+            // next copy is one refresh early, leave it queued for the next midpoint.
+            let endpoint = if post_selected
+                && let Some(time) = previous_midpoint
+                && let (Some(l), Some(r)) = (g[0].front(), g[1].front())
+                && l.fence_val.max(r.fence_val) == pace_last_copy
+                && let Some(next) = g.iter().flatten().filter(|f| f.fence_val <= copy_done)
+                    .max_by_key(|f| f.fence_val)
+                && (next.width, next.height, next.format) == (l.width, l.height, l.format)
+                && cadence::endpoint_due(time, frame.predicted_display_time,
+                    DISPLAY_PERIOD_NS.load(Ordering::Relaxed), pace_last_copy, next.fence_val)
+            {
+                deferred += 1;
+                Some((l.clone(), r.clone()))
+            } else {
+                None
+            };
+            let (ready_l, ready_r) = if let Some((l, r)) = endpoint {
+                (Some(l), Some(r))
+            } else if stereo_synced() {
                 // Atomic double-buffered stereo pair lock for Synced Sequential Stereo:
                 // Never display `(L_{N+1}, R_N)` while `R_{N+1}` is still rendering! Pick the
                 // latest completed Pass-1 eye (`second`), then pair it with the latest completed
@@ -3072,6 +3096,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         } else {
             None
         };
+        if previous_midpoint.is_some() && aer_pair.is_none() {
+            mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
+            mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
+        }
         let src_snap = if aer_pair.is_some() {
             aer_pair
         } else {
@@ -3505,9 +3533,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         if asw_stale == 0 { left = other; } else { right = Some(other); }
                         if post_selected {
                             generated = pd::interpolate(&mut post, &list, fresh, &c);
-                            // Never chain two intermediate submissions if a new title
-                            // frame arrived early. Repeated snapshots show the real pair.
-                            if let Some(pair) = &generated && !last_midpoint {
+                            if let Some(pair) = &generated {
                                 left = &pair[0];
                                 right = Some(&pair[1]);
                                 midpoint = true;
@@ -3562,7 +3588,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     }
                 }
                 if post_selected { submitted_pair = Some((copy_val, midpoint)); }
-                last_midpoint = midpoint;
+                midpoint_time = midpoint.then_some(frame.predicted_display_time);
+                if post_selected && !midpoint && previous_midpoint.is_none() && copy_val == pace_last_copy {
+                    repeated_real += 1;
+                }
                 if midpoint {
                     post_frames += 1;
                     atw_render_q = midpoint_q.unwrap_or(atw_render_q);
@@ -3588,6 +3617,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         "vr: pacing (last 300 submits): repeats={pace_repeats}, skipped={pace_skipped}, longest repeat run={pace_run_max}, lock={}",
                         lock_label()
                     ));
+                    if post_selected {
+                        vr_log(&format!("vr: AFW FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}"));
+                    }
+                    deferred = 0;
+                    repeated_real = 0;
                     pace_repeats = 0;
                     pace_skipped = 0;
                     pace_run_max = 0;

@@ -8,7 +8,11 @@ fn combined_gpu_readback() {
     let dev = &crate::host::offline_host().unwrap().device;
     println!("{}", crate::dlss::prepare().unwrap());
     let full = std::env::var_os("LARP_TEST_FULL_SIZE").is_some();
-    let (w, h) = if full {
+    let far = std::env::var_os("LARP_TEST_FAR").is_some();
+    let disparity = if far { 1 } else { 8 };
+    let (w, h) = if far {
+        (2688, 2496)
+    } else if full {
         (3072u32, 2848u32)
     } else {
         (1920, 1080)
@@ -75,7 +79,7 @@ fn combined_gpu_readback() {
                 12
             };
             let shift = (seq as i32 - 1) * step;
-            let edge = w as i32 / 2 + sign * 8 + shift;
+            let edge = w as i32 / 2 + sign * disparity + shift;
             list.ClearRenderTargetView(rtvs[0], &[0.05, 0., 0., 1.], None);
             list.ClearRenderTargetView(
                 rtvs[0],
@@ -87,10 +91,19 @@ fn combined_gpu_readback() {
                     bottom: h as i32,
                 }]),
             );
-            list.ClearRenderTargetView(rtvs[1], &[0.05, 0., 0., 0.], None);
+            list.ClearRenderTargetView(
+                rtvs[1],
+                &[if far { 0.00625 } else { 0.05 }, 0., 0., 0.],
+                None,
+            );
             list.ClearRenderTargetView(
                 rtvs[2],
-                &[-16. * sign as f32 - step as f32, 0., 0., 0.],
+                &[
+                    -2. * disparity as f32 * sign as f32 - step as f32,
+                    0.,
+                    0.,
+                    0.,
+                ],
                 None,
             );
             list.ResourceBarrier(&[
@@ -169,7 +182,7 @@ fn combined_gpu_readback() {
                         .unwrap_or(w as usize);
                     buf.Unmap(0, None);
                     println!("frame {seq} eye {i}: edge {pos}");
-                    let expected = w as i32 / 2 + [8, -8][i] + shift - step / 2;
+                    let expected = w as i32 / 2 + [disparity, -disparity][i] + shift - step / 2;
                     assert!(
                         pos.abs_diff(expected as usize) <= 2,
                         "expected edge at {expected}"
