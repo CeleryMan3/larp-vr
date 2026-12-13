@@ -1742,9 +1742,10 @@ pub(crate) fn present(
     // `pacer()` can flip the generated frames on the refresh grid with no pulldown judder.
     static LAST_VR_FG_BEAT: Mutex<Option<Instant>> = Mutex::new(None);
     if let Some(lock_period) = crate::vr::fps_lock_period() {
-        // In True Stereo (Synced Sequential / AER), 2 presents = 1 stereo pair (L+R),
-        // so each present gets half the period: the pair keeps the locked rate per eye.
-        let beat_period = if crate::vr::stereo_true() { lock_period / 2 } else { lock_period };
+        // Every mode locks the title's own frames (each present). In True Stereo (Synced /
+        // AER) one present is one eye, so a stereo pair takes two locked frames: pairing at
+        // the locked rate per eye would need twice the title's 60 fps cap (90 at 90 Hz).
+        let beat_period = lock_period;
         let deadline = {
             let mut last = LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();

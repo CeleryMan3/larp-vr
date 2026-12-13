@@ -353,6 +353,10 @@ static ADS_HELD: AtomicBool = AtomicBool::new(false);
 /// VR hand markers (VIVR M3a): a sphere at each tracked controller and a short pointer on the right.
 /// Off by default (F10 -> VR -> VR Hand Markers).
 static HAND_MARKERS: AtomicBool = AtomicBool::new(false);
+/// Height (degrees) of the floating screen for the title's menus and cutscenes (F10 -> VR ->
+/// Menu & Cutscene Screen). Fixed, so entering a menu never shows the screen at the 95 deg
+/// gameplay FOV first. `0` = follow the title's FOV (`0.70 * tan(fov / 2)`, the old behaviour).
+static MENU_SCREEN_DEG: AtomicU32 = AtomicU32::new(40);
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
@@ -404,6 +408,14 @@ pub fn set_aim_eye(m: u32) {
 
 pub fn set_ads_held(on: bool) {
     ADS_HELD.store(on, Ordering::Relaxed);
+}
+
+pub fn menu_screen_deg() -> u32 {
+    MENU_SCREEN_DEG.load(Ordering::Relaxed)
+}
+
+pub fn set_menu_screen_deg(d: u32) {
+    MENU_SCREEN_DEG.store(if d == 0 { 0 } else { d.clamp(20, 90) }, Ordering::Relaxed);
 }
 
 pub fn hand_markers() -> bool {
@@ -705,7 +717,8 @@ pub fn save_settings() {
          rt_history_fix = {}\n\
          rt_refl_history = {}\n\
          aim_eye = {}\n\
-         hand_markers = {}\n",
+         hand_markers = {}\n\
+         menu_screen_deg = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -741,6 +754,7 @@ pub fn save_settings() {
         rt_refl_history(),
         aim_eye(),
         u8::from(hand_markers()),
+        menu_screen_deg(),
     );
     let _ = std::fs::write(&path, body);
 }
@@ -825,6 +839,10 @@ fn load_saved_settings() {
             },
             "hand_markers" => {
                 set_hand_markers(b);
+                loaded += 1;
+            },
+            "menu_screen_deg" => if let Ok(n) = val.parse::<u32>() {
+                set_menu_screen_deg(n);
                 loaded += 1;
             },
             _ => {}
@@ -3126,8 +3144,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 let th = ((vfov * 0.5).tan() * screen_scale).clamp(0.20, 2.5);
                 (th * aspect, th)
             } else if !head_on {
-                // In-game title/pause menus & cutscenes: 0.70x comfortable floating screen.
-                let th = ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0);
+                // In-game title/pause menus & cutscenes: a floating screen of a fixed height
+                // (F10 -> VR -> Menu & Cutscene Screen), or 0.70x the title's FOV if set to follow it.
+                let deg = menu_screen_deg();
+                let th = if deg > 0 {
+                    (deg as f32 * 0.5).to_radians().tan()
+                } else {
+                    ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0)
+                };
                 (th * aspect, th)
             } else if fixed_tw > 0.1 {
                 (fixed_tw, fixed_tw / aspect)

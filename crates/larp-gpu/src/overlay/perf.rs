@@ -657,7 +657,9 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let eye_div = if crate::vr::active() && crate::vr::stereo_true() { 2.0f32 } else { 1.0f32 };
+            // The title's own frames in every mode (as the FPS lock counts them): in True Stereo
+            // each one is one eye, so a stereo pair is two of them.
+            let eye_div = 1.0f32;
             let (each, _, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)

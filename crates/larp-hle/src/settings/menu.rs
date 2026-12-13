@@ -56,6 +56,7 @@ const VR_VFOV_CLAMP_STEPS: &[u32] = &[105, 100, 95, 90, 85, 80, 75, 70, 65, 0];
 const VR_SCALE_STEPS: &[f32] = &[0.50, 0.75, 0.85, 1.00, 1.15, 1.25, 1.50, 2.00];
 const VR_SHARP_STEPS: &[f32] = &[0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
 const VR_FADE_STEPS: &[f32] = &[0.0, 1.5, 3.0, 5.0, 8.0];
+const VR_MENU_SCREEN_STEPS: &[u32] = &[30, 35, 40, 45, 50, 55, 60, 0];
 const VR_HUD_STEPS: &[f32] = &[0.30, 0.35, 0.40, 0.45, 0.50, 0.56, 0.62, 0.68, 0.75, 0.82, 0.90, 1.00];
 const VR_FOV_DLSS_STEPS: &[u32] = &[100, 75, 65, 55, 45, 35, 25];
 
@@ -81,6 +82,7 @@ enum VrRow {
     TimeOfDay,
     PerfOverlay,
     Fov,
+    MenuScreen,
     MotionControls,
     AimEye,
     HandMarkers,
@@ -108,6 +110,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::TimeOfDay,
     VrRow::PerfOverlay,
     VrRow::Fov,
+    VrRow::MenuScreen,
     VrRow::MotionControls,
     VrRow::AimEye,
     VrRow::HandMarkers,
@@ -256,6 +259,14 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             .collect(),
         VrRow::TimeOfDay => vec!["Auto".into(), "Morning (7:00)".into(), "Afternoon (14:00)".into(), "Evening (18:30)".into(), "Night (22:30)".into()],
         VrRow::PerfOverlay => vec!["Off".into(), "Small (Compact In-VR Pill)".into(), "Medium (Full Stats)".into()],
+        VrRow::MenuScreen => VR_MENU_SCREEN_STEPS
+            .iter()
+            .map(|&d| match d {
+                0 => "Follow Game FOV (old)".to_string(),
+                40 => "40 deg (Default)".to_string(),
+                d => format!("{d} deg"),
+            })
+            .collect(),
         VrRow::Fov => VR_VFOV_CLAMP_STEPS.iter().map(|&d| match d { 0 => "Game Default".into(), 95 => "95 deg (Full VR)".into(), v => format!("{v} deg") }).collect(),
         VrRow::MotionControls => vec!["Off".into(), "On (Gun Aim with LT)".into()],
         VrRow::AimEye => vec!["Off (Both Eyes)".into(), "Right Eye".into(), "Left Eye".into()],
@@ -302,6 +313,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::TimeOfDay => (vr::time_of_day_mode() as usize).min(4),
         VrRow::PerfOverlay => larp_gpu::overlay::perf::size() as usize,
         VrRow::Fov => nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()),
+        VrRow::MenuScreen => VR_MENU_SCREEN_STEPS.iter().position(|&d| d == vr::menu_screen_deg()).unwrap_or(2),
         VrRow::MotionControls => usize::from(vr::motion_controls()),
         VrRow::AimEye => (vr::aim_eye() as usize).min(2),
         VrRow::HandMarkers => usize::from(vr::hand_markers()),
@@ -397,6 +409,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                 _ => Size::Off,
             });
         }
+        VrRow::MenuScreen => vr::set_menu_screen_deg(VR_MENU_SCREEN_STEPS[idx.min(VR_MENU_SCREEN_STEPS.len() - 1)]),
         VrRow::Fov => {
             vr::set_hfov_clamp_deg(0);
             vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[idx.min(VR_VFOV_CLAMP_STEPS.len() - 1)]);
@@ -444,6 +457,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::RtReflHistory => ("RT Reflection History", "Restart to apply. Frames the RT reflection denoiser accumulates (4 frames = clean water + reduced ghosting; 1 = no accumulation)."),
         VrRow::TimeOfDay => ("Time of Day", "Instantly jumps the title's world clock to Morning, Afternoon, Evening (sunset), or Night."),
         VrRow::PerfOverlay => ("Performance Overlay (F9)", "Shows FPS, post-FG FPS, ET-FOV status, and frame times directly inside VR."),
+        VrRow::MenuScreen => ("Menu & Cutscene Screen", "Height of the floating screen for the title's menus and cutscenes. Smaller = farther and smaller; 'Follow Game FOV' is the old behaviour, which first shows the menu at the 95 deg gameplay FOV."),
         VrRow::Fov => ("FOV", "Controls VR camera FOV (horizontal FOV auto-matches 1:1; 95 deg fills headset, lower = sharper)."),
         VrRow::AimEye => ("Aiming Eye", "Depth 3D, first person: while you hold LT to aim, this eye sees the game's own camera so iron sights and red dots line up with the target (like aiming with your dominant eye)."),
         VrRow::HandMarkers => ("VR Hand Markers", "Shows a small sphere at each tracked controller and a short pointer on the right hand, so you can see where your hands are."),
