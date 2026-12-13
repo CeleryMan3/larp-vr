@@ -13,6 +13,7 @@ This fork keeps everything in larp-vr v0.9.5 and adds the motion-aim, hand-marke
 - **Fix: the player crouched when you moved the controllers.** The motion "fist punch" pressed B on every fast hand movement, and B crouches on the default layout. The punch is removed; B now comes only from the controller's own B button.
 - **Motion aim follows your hand (LT only).** With F10 → VR → Motion Controls on, aiming with the controller works only while LT is held. About 0.1 s after you press LT, the character's aim turns to where the right controller points, then keeps following it on every game frame. It no longer starts at the centre of the view, so the gun, the reticle and the hand markers line up.
 - **Fix: the first-person view slowly drifted a few degrees in yaw from the headset.** A thumb resting on a VR stick briefly counted as a stick turn, and the body's catch-up turn leaked into the view on those frames. Releasing LT also snapped the view to where the gun had turned. Stick turns now need a clear push (on at 30 %, off at 15 %), and the view stays where it was when you release LT.
+- **Fix: zoomed cutscenes, an oversized pause menu, and HUD/subtitles outside the headset's view.** larp-vr v0.9.5 runs the ultrawide "any resolution" patches for the VR resolutions, which re-lay the UI and cutscene framing for the headset's aspect and render a larger frame than the headset shows. In VR the resolution goes to the game as asked again, without those patches, as it did up to LarpCity VR 0.9.3 (and larp-vr v0.8.0). The full resolution is kept.
 - **New: Aiming Eye** (F10 → VR, default `Right Eye`). In Depth 3D, first person, while you hold LT, one eye sees the game's own camera, so iron sights and red dots line up with the target, like aiming with your dominant eye. `Off` keeps both eyes symmetric. It has no effect in True Stereo (Synced / AER). *(Idea from VIVR.)*
 - **New: VR Hand Markers** (F10 → VR, default `On`). A small sphere is drawn at each tracked controller, plus a 15 cm pointer along the right hand's aim. While your hands move, each headset refresh is re-warped, so turn it off if it costs FPS. *(Idea from VIVR's PS VR2 Sense markers.)*
 
@@ -105,6 +106,7 @@ See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scri
 - remove o soco por movimento, que fazia o personagem se abaixar;
 - faz a mira pelo controle funcionar só com LT, alinhada ao controle direito cerca de 0,1 s depois de apertar;
 - corrige o desvio de alguns graus na visão em primeira pessoa;
+- corrige o zoom das cutscenes, o menu de pausa gigante e o HUD e as legendas fora da tela do headset;
 - adiciona o **Aiming Eye** (olho dominante na mira, no Depth 3D) e os **marcadores das mãos**.
 
 Para atualizar uma pasta antiga, troque o `larp.exe` **e** a pasta `shader-replace` inteira.
