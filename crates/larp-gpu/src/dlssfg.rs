@@ -1746,17 +1746,42 @@ pub(crate) fn present(
         // AER) one present is one eye, so a stereo pair takes two locked frames: pairing at
         // the locked rate per eye would need twice the title's 60 fps cap (90 at 90 Hz).
         let beat_period = lock_period;
+        // Phase-locked to the headset's frame grid (the worker's last xrWaitFrame return): each
+        // title frame lands half a refresh before a headset frame, so every one is shown exactly
+        // `N` times. A free-running timer drifts against the grid and shows some frames once
+        // more and skips others, which a runtime's spacewarp (VD SSW) turns into wobble.
+        let snap = |t: Instant| -> Instant {
+            match (crate::vr::vsync_anchor(), crate::vr::display_period()) {
+                (Some(anchor), Some(p)) if !p.is_zero() => {
+                    let p_ns = p.as_nanos() as i128;
+                    let origin = anchor.checked_sub(p / 2).unwrap_or(anchor);
+                    let off = if t >= origin {
+                        t.duration_since(origin).as_nanos() as i128
+                    } else {
+                        -(origin.duration_since(t).as_nanos() as i128)
+                    };
+                    let k = (off + p_ns / 2).div_euclid(p_ns);
+                    let at = k * p_ns;
+                    if at >= 0 {
+                        origin + Duration::from_nanos(at as u64)
+                    } else {
+                        origin.checked_sub(Duration::from_nanos((-at) as u64)).unwrap_or(origin)
+                    }
+                }
+                _ => t,
+            }
+        };
         let deadline = {
             let mut last = LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             match *last {
-                Some(prev) if now.duration_since(prev) < beat_period => {
-                    let target_t = prev + beat_period;
+                Some(prev) if now.duration_since(prev) < beat_period + beat_period / 2 => {
+                    let target_t = snap(prev + beat_period);
                     *last = Some(target_t);
-                    Some(target_t)
+                    (target_t > now).then_some(target_t)
                 }
                 _ => {
-                    *last = Some(now);
+                    *last = Some(snap(now));
                     None
                 }
             }

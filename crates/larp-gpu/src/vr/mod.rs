@@ -338,6 +338,9 @@ static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
 static VR_FPS_LOCK: AtomicU32 = AtomicU32::new(1);
 /// Live OpenXR `predictedDisplayPeriod` in nanoseconds (e.g. `13_888_900` = 72 Hz, `11_111_111` = 90 Hz).
 static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
+/// When the worker's last `xrWaitFrame` returned (ns since `START_INSTANT`, 0 = none yet):
+/// the phase of the headset's frame grid, which the FPS lock snaps the title's frames to.
+static VSYNC_ANCHOR_NS: AtomicU64 = AtomicU64::new(0);
 /// RT denoiser history fix for True Stereo (AER / Synced), applied at start (needs a restart):
 /// `0` = Off (game default), `1` = Reflections only (GI history kept), `2` = Reflections + GI
 /// (GI history reset every frame: stops GI ghosting but makes RT shadows grainy).
@@ -472,6 +475,12 @@ pub fn set_rt_refl_history(frames: u32) {
 pub(crate) fn display_period() -> Option<std::time::Duration> {
     let ns = DISPLAY_PERIOD_NS.load(Ordering::Relaxed);
     (ns >= 5_000_000 && ns <= 25_000_000).then(|| std::time::Duration::from_nanos(ns))
+}
+
+/// The headset frame grid's phase: the instant the worker's last `xrWaitFrame` returned.
+pub(crate) fn vsync_anchor() -> Option<std::time::Instant> {
+    let ns = VSYNC_ANCHOR_NS.load(Ordering::Relaxed);
+    (ns != 0).then(|| *START_INSTANT.get_or_init(std::time::Instant::now) + std::time::Duration::from_nanos(ns))
 }
 
 /// One real game frame's period under the FPS lock (`display_period * 2` or `* 3`), if on.
@@ -2370,6 +2379,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut filt_cam_ms: u64 = 0;
     let mut last_atw_target_ms: u64 = 0;
     let mut last_warp_copy_val: u64 = 0;
+    // Submission pacing over the last 300 submits: the same game frame shown again (repeat) or
+    // game frames never shown (skipped). Steady at 1/2 refresh: half the submits repeat, none
+    // skipped; drift between the game's clock and the headset's shows as uneven runs of both.
+    let mut pace_last_copy: u64 = 0;
+    let mut pace_repeats: u32 = 0;
+    let mut pace_skipped: u64 = 0;
+    let mut pace_run: u32 = 0;
+    let mut pace_run_max: u32 = 0;
     let mut last_warp_roll: f32 = 0.0;
     let mut aim_shift_cur: f32 = 0.0;
     let mut aim_shift_ms: u64 = 0;
@@ -2391,7 +2408,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         recenter_was_down = down;
 
         let frame = match xr.begin_frame() {
-            Ok(Some(f)) => f,
+            Ok(Some(f)) => {
+                let since = START_INSTANT.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+                VSYNC_ANCHOR_NS.store(since.max(1), Ordering::Relaxed);
+                f
+            }
             Ok(None) => {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
@@ -2545,7 +2566,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         }
         if frame.predicted_display_period > 0 {
             let ns = (frame.predicted_display_period as u64).clamp(5_000_000, 25_000_000);
-            DISPLAY_PERIOD_NS.store(ns, Ordering::Relaxed);
+            let was = DISPLAY_PERIOD_NS.swap(ns, Ordering::Relaxed);
+            // A runtime's spacewarp (VD SSW, ASW) may halve the app's rate: log what it reports.
+            if was == 0 || (was as i64 - ns as i64).unsigned_abs() > 200_000 {
+                vr_log(&format!(
+                    "vr: headset frame period {:.2} ms ({:.1} Hz), FPS lock {}",
+                    ns as f64 * 1e-6,
+                    1e9 / ns as f64,
+                    match fps_lock_mode() { 1 => "1/2", 2 => "1/3", _ => "off" }
+                ));
+            }
         }
         // When the F10 overlay opens, anchor it directly in front of the user's current gaze
         // as a room-fixed panel; on close, resync so VR resumes immediately.
@@ -3425,6 +3455,28 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     }
                 }
                 let n = FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1;
+                if pace_last_copy != 0 {
+                    if copy_val == pace_last_copy {
+                        pace_repeats += 1;
+                        pace_run += 1;
+                        pace_run_max = pace_run_max.max(pace_run);
+                    } else {
+                        pace_run = 0;
+                        if copy_val > pace_last_copy + 1 {
+                            pace_skipped += copy_val - pace_last_copy - 1;
+                        }
+                    }
+                }
+                pace_last_copy = copy_val;
+                if n % 300 == 0 {
+                    vr_log(&format!(
+                        "vr: pacing (last 300 submits): repeats={pace_repeats}, skipped={pace_skipped}, longest repeat run={pace_run_max}, lock={}",
+                        match fps_lock_mode() { 1 => "1/2", 2 => "1/3", _ => "off" }
+                    ));
+                    pace_repeats = 0;
+                    pace_skipped = 0;
+                    pace_run_max = 0;
+                }
                 if n == 1 || n % 300 == 0 {
                     let copied = COPIES_DONE.load(Ordering::Relaxed);
                     let skipped = COPIES_SKIPPED.load(Ordering::Relaxed);
