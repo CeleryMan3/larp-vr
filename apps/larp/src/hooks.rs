@@ -451,8 +451,9 @@ fn backbuffer_budget(
 }
 
 /// Even a listed mode can be superseded by the Ultrawide toggle.
+/// PCVR: the HMD sizes are the run's as asked (no fallback in `settle_output`).
 fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| !pending && larp_game::settings::title_lists(w, h))
+    output.filter(|&(w, h)| !pending && (larp_gpu::vr::active() || larp_game::settings::title_lists(w, h)))
 }
 
 fn backbuffer_target(
@@ -473,6 +474,9 @@ fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> 
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
     let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
         0
+    } else if larp_gpu::vr::active() {
+        // PCVR runs without larp-ultrawide's patches: the UI plane stays 3840x2160 (v0.8.0).
+        2 * surface(3840, 2160)
     } else {
         let (ui_w, ui_h) = ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));
         2 * surface(ui_w, ui_h)
@@ -560,7 +564,7 @@ fn patch_backbuffer_budget(
 ) -> bool {
     let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
     static VR_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if (w > 3840 || h > 2160) && !VR_DONE.swap(true, Ordering::AcqRel) {
+    if larp_gpu::vr::active() && (w > 3840 || h > 2160) && !VR_DONE.swap(true, Ordering::AcqRel) {
         // SAFETY: called once before device init on the mapped image.
         unsafe { patch_custom_vr_output_mode(base, w, h) };
     }

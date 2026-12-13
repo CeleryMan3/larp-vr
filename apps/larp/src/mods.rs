@@ -225,6 +225,12 @@ fn saved_resolution(game_dir: Option<&Path>) -> Option<String> {
 /// any-resolution patches, which this then starts with that size whatever the
 /// Ultrawide toggle says.
 fn unlisted_resolution(game_dir: Option<&Path>) -> Option<(u32, u32)> {
+    // PCVR sizes go to the title as they are (v0.8.0): larp-ultrawide's any-resolution
+    // patches re-lay the UI and the cutscene framing for the HMD aspect, which zooms
+    // cutscenes and pushes the HUD, subtitles and pause menu out past the headset's view.
+    if larp_gpu::vr::active() {
+        return None;
+    }
     let text = std::env::var("LARP_RESOLUTION")
         .ok()
         .filter(|s| !s.trim().is_empty())
