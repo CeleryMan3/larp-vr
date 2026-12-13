@@ -18,6 +18,9 @@ Copy-Item (Join-Path $repo "vr-package\Install-Over-LarpCity.cmd") $stage -Force
 Copy-Item (Join-Path $repo "vr-package\Uninstall-VR.cmd") $stage -Force
 Copy-Item (Join-Path $repo "VR-README.md") $stage -Force
 
+Copy-Item (Join-Path $repo "vr-package\Install-PureDark-AFW.cmd") $stage -Force
+Copy-Item (Join-Path $repo "LICENSE") $stage -Force
+
 # Bundled DXIL replacement shaders (required)
 $shadersSrc = Join-Path $repo "target\shader-replace"
 if (-not (Test-Path $shadersSrc)) { throw "Missing $shadersSrc - run cargo build --release --bin larp first" }

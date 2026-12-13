@@ -6,6 +6,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rerun-if-changed=src/vr/pd.cpp");
+    println!("cargo:rerun-if-changed=src/vr/pd_list.inl");
+    println!("cargo:rerun-if-changed=src/vr/pd_prepare.inl");
+    println!("cargo:rustc-link-lib=d3dcompiler");
+    println!("cargo:rustc-link-lib=bcrypt");
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -16,6 +21,7 @@ fn main() {
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
+        .file("src/vr/pd.cpp")
         .warnings(false);
     // The shim catches what its counts throw (`d3d12ma/shim.cpp`); without
     // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock

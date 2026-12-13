@@ -1,14 +1,17 @@
-# LarpCity VR 0.9.6 — Standalone PCVR Mod (community fork of `larp-vr`)
+# LarpCity VR 0.9.6 — Standalone PCVR Mod
 
 A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr) v0.9.5**, which runs on **[VODKA (`skuza-oss/vodka` v0.7.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and was inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
-This fork keeps everything in larp-vr v0.9.5 and adds the motion-aim, hand-marker and aiming-eye changes listed below.
+**AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. This release integrates [Rivas1985’s v0.9.6 changes](https://github.com/Rivas1985/larp-vr/releases/tag/v0.9.6). See [VR setup and troubleshooting](VR-README.md).
 
-> **No original game files are included.** Supply your own game files (`Game` folder). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
+> **No original game files are included.** Supply your own game files (`Game` folder). The core components — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — are bundled in the standalone release zip.
 
 ---
 
-## What's new in LarpCity VR 0.9.6 (on top of larp-vr v0.9.5)
+## What’s new in LarpCity VR 0.9.6
+
+- **Alternate Frame Warping** with native fallback, motion correction and separate per-eye DLSS frame generation. The original AFW-only mode remains available.
+- **F9 performance display** counts complete pairs in Synced Stereo and measures distinct post-AFW submissions when interpolation is active.
 
 - **Fix: the player crouched when you moved the controllers.** The motion "fist punch" pressed B on every fast hand movement, and B crouches on the default layout. The punch is removed; B now comes only from the controller's own B button.
 - **Motion aim follows your hand (LT only).** With F10 → VR → Motion Controls on, aiming with the controller works only while LT is held. About 0.1 s after you press LT, the character's aim turns to where the right controller points, then keeps following it on every game frame. It no longer starts at the centre of the view, so the gun, the reticle and the hand markers line up.
@@ -26,10 +29,11 @@ This fork keeps everything in larp-vr v0.9.5 and adds the motion-aim, hand-marke
 ## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.9.5-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
+2. Download and extract **`larp-vr-v0.9.6-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
    - No separate LarpCity/VODKA install is required.
    - No manual DLSS DLL downloads are required — all DLSS / DLSS-FG / DLSS-RR / DLSS-NR files are pre-bundled.
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
+   - On first launch, choose **Y** to download the separate PureDark plugin directly from GitHub. The installer verifies both SHA-256 checksums. You can also run **`Install-PureDark-AFW.cmd`** later. Without the plugin, native AFW runs without frame generation.
    - On first run, paste the path to your `Game` folder (or the game executable). It is saved automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` so future launches are 1-click.
 
 *(For flat-screen play without VR, launch `larp.exe` directly without `LARP_VR=1`.)*
@@ -39,7 +43,7 @@ This fork keeps everything in larp-vr v0.9.5 and adds the motion-aim, hand-marke
 ## Key Features
 
 - **Updated to VODKA v0.7.0** — Radeon GPU support, background save handling, camera controls, sparse alias-pool & streamed texture heap compaction (huge VRAM relief for 8 GB GPUs), GPU compute BC texture detiling, FIFO async submission, aligned DLSS reflection tiles, and DX12 pipeline upgrades.
-- **True Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — **Synced Sequential (default)**, **Alternating Eye (AER)**, **Halo-Free Depth 3D**, and **Virtual Screen** modes with automatic live OpenXR headset IPD, cutscene letterbox removal, and a streamlined single `FOV` slider (auto 1:1 horizontal FOV).
+- **True Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — **AER + PureDark AFW + DLSS FG (default)**, **Synced Sequential**, **Alternating Eye (AER)**, **Halo-Free Depth 3D**, and **Virtual Screen** modes with automatic live OpenXR headset IPD, cutscene letterbox removal, and a streamlined single `FOV` slider (auto 1:1 horizontal FOV).
 - **Eye-Tracked Foveated Rendering**:
   - **CheekyFoveated DLSS** (including DLAA fovea + Preset M) — runs DLSS strictly on the eye-tracked foveal subrect with cached per-eye NGX features.
   - **Color-Safe Variable Rate Shading (VRS)** — skips integer Visibility Buffers and motion vectors so there are no shifting peripheral triangles.
@@ -93,7 +97,7 @@ See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scri
 ---
 
 ## Credits
-- **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr)** — the standalone PCVR mod this fork is based on (v0.9.5).
+- **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr)** — the standalone PCVR project (v0.9.5).
 - **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** & **[LarpCity (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
 - **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline; the aiming-eye and hand-marker ideas in 0.9.6. Thanks also to its forks: [zcoppola/vivr](https://github.com/zcoppola/vivr), [ytc44/vivr](https://github.com/ytc44/vivr), [shehbajdhillon/vivr](https://github.com/shehbajdhillon/vivr), [alxxqzz/vivr](https://github.com/alxxqzz/vivr), [Gaijin81/vivr](https://github.com/Gaijin81/vivr), [esp1esp1/vivr](https://github.com/esp1esp1/vivr), [mattymattmattmatt/VRVI](https://github.com/mattymattmattmatt/VRVI), [mtp-24/vivr](https://github.com/mtp-24/vivr), and [Joehoehoepi/vivr](https://github.com/Joehoehoepi/vivr).
 - **[Rivas1985 (`Rivas1985/larp-vr`)](https://github.com/Rivas1985/larp-vr)** — Tunable **RT Stereo History Fix** and **RT Reflection History** (`F10 → VR Adv`) controls and startup reflection-history inspection.
@@ -104,7 +108,7 @@ See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scri
 
 ## Em português
 
-**LarpCity VR 0.9.6** é um fork do larp-vr v0.9.5 (que já usa o VODKA v0.7.0). Em relação ao original, ele:
+**LarpCity VR 0.9.6** inclui as alterações de Rivas1985 e usa AER + PureDark AFW + DLSS FG por padrão em novos perfis do larp-vr (que já usa o VODKA v0.7.0). Em relação ao original, ele:
 
 - remove o soco por movimento, que fazia o personagem se abaixar;
 - faz a mira pelo controle funcionar só com LT, alinhada ao controle direito cerca de 0,1 s depois de apertar;

@@ -64,6 +64,7 @@ if errorlevel 1 (
 
 echo Copying Launch-VR.cmd, Uninstall-VR.cmd, and VR-README.md ...
 copy /Y "%PKG_DIR%\Launch-VR.cmd" "%TARGET%\Launch-VR.cmd" >nul
+if exist "%PKG_DIR%\Install-PureDark-AFW.cmd" copy /Y "%PKG_DIR%\Install-PureDark-AFW.cmd" "%TARGET%\Install-PureDark-AFW.cmd" >nul
 if exist "%PKG_DIR%\Uninstall-VR.cmd" copy /Y "%PKG_DIR%\Uninstall-VR.cmd" "%TARGET%\Uninstall-VR.cmd" >nul
 if exist "%PKG_DIR%\VR-README.md" copy /Y "%PKG_DIR%\VR-README.md" "%TARGET%\VR-README.md" >nul
 for %%D in (dlss fsr D3D12 shader-replace) do (

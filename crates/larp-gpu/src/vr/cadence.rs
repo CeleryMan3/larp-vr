@@ -1,0 +1,125 @@
+//! Count distinct stereo images accepted by OpenXR, independently of the
+//! desktop swapchain. A repeated submission with a newer head pose is not FG.
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static SHOWN: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn shown_fps() -> Option<f64> {
+    let fps = SHOWN.load(Ordering::Relaxed);
+    (super::afw_fg_selected() && fps != 0).then_some(fps as f64 / 100.0)
+}
+
+#[derive(Default)]
+pub(super) struct Meter {
+    start: Option<u64>,
+    last: Option<(u64, bool)>,
+    distinct: u32,
+    midpoints: u32,
+}
+
+impl Meter {
+    fn sample(&mut self, now: u64, image: Option<(u64, bool)>) -> Option<u32> {
+        let Some(image) = image else {
+            *self = Self::default();
+            return Some(0);
+        };
+        let elapsed = now.saturating_sub(*self.start.get_or_insert(now));
+        if self.last.replace(image).is_some_and(|prev| prev != image) {
+            self.distinct += 1;
+            self.midpoints += u32::from(image.1);
+        }
+        if elapsed < 750 {
+            return None;
+        }
+        let rate = if self.midpoints > 0 && elapsed < 2000 {
+            (self.distinct as u64 * 100_000 / elapsed) as u32
+        } else {
+            0
+        };
+        self.start = Some(now);
+        self.distinct = 0;
+        self.midpoints = 0;
+        Some(rate)
+    }
+
+    pub(super) fn publish(&mut self, now: u64, image: Option<(u64, bool)>) {
+        if let Some(rate) = self.sample(now, image) {
+            SHOWN.store(rate, Ordering::Relaxed);
+        }
+    }
+}
+
+// Some runtimes return a multiple of the headset period on missed refreshes.
+// Never feed those intermittent doubles back into the game's frame limiter.
+#[derive(Default)]
+pub(super) struct Period {
+    stable: u64,
+    slower: u32,
+}
+impl Period {
+    pub(super) fn observe(&mut self, raw: u64, aer: bool) -> u64 {
+        let next = raw.clamp(5_000_000, 25_000_000);
+        if aer && self.stable != 0 && raw > self.stable + 200_000 {
+            self.slower += 1;
+            // Recognise missed refreshes before clamping 27.78 ms to 25 ms.
+            let multiple = (raw + self.stable / 2) / self.stable;
+            if (multiple >= 2 && raw.abs_diff(self.stable * multiple) < 300_000 && raw > 25_000_000)
+                || self.slower < 30
+            {
+                self.slower = self.slower.min(30);
+                return self.stable;
+            }
+        }
+        self.slower = 0;
+        self.stable = next;
+        next
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn simulate_72hz() {
+    let mut m = Meter::default();
+    m.publish(0, Some((0, false)));
+    for i in 1..=54 {
+        m.publish(i * 750 / 54, Some((i.div_ceil(2), i % 2 == 1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refresh_and_skips() {
+        let mut period = Period::default();
+        for _ in 0..300 {
+            assert_eq!(period.observe(13_888_900, true), 13_888_900);
+            assert_eq!(period.observe(27_777_800, true), 13_888_900);
+        }
+        assert_eq!(period.observe(11_111_111, true), 11_111_111);
+        for _ in 0..30 {
+            period.observe(13_888_900, true);
+        }
+        assert_eq!(period.stable, 13_888_900);
+        assert_eq!(period.observe(20_000_000, false), 20_000_000);
+    }
+
+    #[test]
+    fn actual_stereo_pairs_exclude_repeats() {
+        let mut meter = Meter::default();
+        assert_eq!(meter.sample(0, Some((0, false))), None);
+        for i in 1..=54 {
+            let fps = meter.sample(i * 750 / 54, Some((i.div_ceil(2), i % 2 == 1)));
+            if i == 54 {
+                assert_eq!(fps, Some(7200));
+            }
+        }
+        for i in 1..=54 {
+            let fps = meter.sample(750 + i * 750 / 54, Some((27 + i.div_ceil(3), i % 3 == 1)));
+            if i == 54 {
+                assert_eq!(fps, Some(4800));
+            }
+        }
+        assert_eq!(meter.sample(2250, Some((45, false))), Some(0));
+        assert_eq!(meter.sample(2300, None), Some(0));
+    }
+}

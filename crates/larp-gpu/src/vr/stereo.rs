@@ -10,12 +10,24 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("vrstereo.hlsl");
 
-// 62 constants + 1 descriptor table = 63 of the 64 root-signature DWORDs.
-const CONSTANTS: u32 = 62;
-const SRVS: u32 = 5;
+// 63 constants + one descriptor table use all 64 root-signature DWORDs.
+const CONSTANTS: u32 = 63;
+const SRVS: u32 = 7;
 const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
 const TABLES: u32 = 32;
+
+pub(crate) const F_AFW: u32 = 1 << 12;
+
+pub(super) fn motion_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => Some(DXGI_FORMAT_R16G16_FLOAT),
+        DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => Some(DXGI_FORMAT_R32G32_FLOAT),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        DXGI_FORMAT_R16G16_SNORM | DXGI_FORMAT_R16G16_UNORM => Some(fmt),
+        _ => None,
+    }
+}
 
 pub(crate) const F_HDR: u32 = 1 << 0;
 pub(crate) const F_HOLE_MIRROR: u32 = 1 << 1;
@@ -92,6 +104,7 @@ pub(crate) struct StereoConstants {
     pub hand_l: [u32; 2],
     /// Half the distance between the eye poses (metres, unscaled).
     pub eye_half: f32,
+    pub afw_baseline: f32,
 }
 const _: () = assert!(size_of::<StereoConstants>() == CONSTANTS as usize * 4);
 
@@ -261,7 +274,7 @@ pub(crate) struct StereoResources {
 
 unsafe impl Send for StereoResources {}
 
-fn create_default_resource(
+pub(super) fn create_default_resource(
     device: &ID3D12Device,
     desc: &D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
@@ -391,6 +404,8 @@ impl StereoResources {
         src_color: &ID3D12Resource,
         src_color_r: Option<&ID3D12Resource>,
         depth: Option<&ID3D12Resource>,
+        motion: Option<&ID3D12Resource>,
+        old_depth: Option<&ID3D12Resource>,
         ui_plane: Option<&ID3D12Resource>,
         xr_eyes: [&ID3D12Resource; 2],
         mut constants: StereoConstants,
@@ -514,12 +529,22 @@ impl StereoResources {
         };
         unsafe { device.CreateShaderResourceView(src_r_res, Some(&src_r_srv), slot(4)) };
 
+        let mv = motion.unwrap_or(&self.dummy_tex);
+        let old = old_depth.unwrap_or(&self.dummy_tex);
+        unsafe {
+            let mut srv = src_srv;
+            srv.Format = motion_format(mv.GetDesc().Format).unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM);
+            device.CreateShaderResourceView(mv, Some(&srv), slot(5));
+            srv.Format = old_depth.map_or(DXGI_FORMAT_R8G8B8A8_UNORM, |t| depth_srv_format(t.GetDesc().Format));
+            device.CreateShaderResourceView(old, Some(&srv), slot(6));
+        }
+
         let dmap_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_FLOAT,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
         };
-        unsafe { device.CreateUnorderedAccessView(&self.dmap, None, Some(&dmap_uav_desc), slot(5)) };
+        unsafe { device.CreateUnorderedAccessView(&self.dmap, None, Some(&dmap_uav_desc), slot(SRVS)) };
 
         let land_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_UNKNOWN,
@@ -533,7 +558,7 @@ impl StereoResources {
                 },
             },
         };
-        unsafe { device.CreateUnorderedAccessView(&self.land, None, Some(&land_uav_desc), slot(6)) };
+        unsafe { device.CreateUnorderedAccessView(&self.land, None, Some(&land_uav_desc), slot(SRVS + 1)) };
 
         let [cl, cr] = &self.cache_eyes;
         for (i, eye_res) in [cl, cr].iter().enumerate() {
@@ -548,7 +573,7 @@ impl StereoResources {
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            unsafe { device.CreateUnorderedAccessView(*eye_res, None, Some(&eye_uav_desc), slot(7 + i as u32)) };
+            unsafe { device.CreateUnorderedAccessView(*eye_res, None, Some(&eye_uav_desc), slot(SRVS + 2 + i as u32)) };
         }
 
         let uav_barrier = || D3D12_RESOURCE_BARRIER {
@@ -685,6 +710,7 @@ mod tests {
         let src_l = make_tex(src_w, src_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         let src_r = make_tex(src_w, src_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         let dep = make_tex(rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let mv = make_tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         let ui = make_tex(3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         let xr_l = make_tex(eye_w, eye_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET);
         let xr_r = make_tex(eye_w, eye_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -735,11 +761,13 @@ mod tests {
             hand_r: [0; 3],
             hand_l: [0; 2],
             eye_half: 0.032,
+            afw_baseline: 0.064,
         };
 
         let mut fval = 0u64;
         let mut run_case = |label: &str, c: StereoConstants, use_r: bool, vary_frame: bool, vary_depth: bool| {
             let iters = 40u64;
+            let afw = c.flags & F_AFW != 0;
             // Warmup 5 iterations
             for i in 0..5u64 {
                 unsafe {
@@ -748,7 +776,7 @@ mod tests {
                 }
                 let fid = if vary_frame { 1000 + fval + i } else { 999 };
                 let dseq = if vary_depth { 1000 + fval + i } else { 999 };
-                stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), Some(&ui), [&xr_l, &xr_r], c, fid, dseq).unwrap();
+                stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), afw.then_some(&mv), afw.then_some(&dep), Some(&ui), [&xr_l, &xr_r], c, fid, dseq).unwrap();
                 unsafe {
                     list.Close().unwrap();
                     let cl = list.cast().unwrap();
@@ -768,7 +796,7 @@ mod tests {
                 }
                 let fid = if vary_frame { 2000 + fval + i } else { 999 };
                 let dseq = if vary_depth { 2000 + fval + i } else { 999 };
-                if stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), Some(&ui), [&xr_l, &xr_r], c, fid, dseq).unwrap() {
+                if stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), afw.then_some(&mv), afw.then_some(&dep), Some(&ui), [&xr_l, &xr_r], c, fid, dseq).unwrap() {
                     hits += 1;
                 }
                 unsafe {
@@ -798,6 +826,12 @@ mod tests {
         let mut c_aer_fast = base;
         c_aer_fast.flags = F_AER | F_HAS_UI;
         run_case("Synced/AER (Warp, Fast Bilinear)", c_aer_fast, true, true, false);
+        let mut afw = c_aer_fast;
+        afw.flags |= F_AFW;
+        afw.conv_px = 1.0;
+        afw.aim_shift = 1.0;
+        afw.asw_stale_eye = 0;
+        run_case("AFW (Bilinear)", afw, true, true, true);
         run_case("Repeated OpenXR Frame (Exact Cache Hit)", c_aer_fast, true, false, false);
     }
 }

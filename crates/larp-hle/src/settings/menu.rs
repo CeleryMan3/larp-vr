@@ -133,7 +133,17 @@ const VR_ADV_ROWS: &[VrRow] = &[
 ];
 
 fn vr_rows_for(page: usize) -> &'static [VrRow] {
-    if page == VR_ADV_PAGE { VR_ADV_ROWS } else { VR_ROWS }
+    if page == VR_ADV_PAGE {
+        return VR_ADV_ROWS;
+    }
+    if larp_gpu::vr::stereo_aer() {
+        // AFW owns reprojection. Keep navigation and rendering on the same row list.
+        static AFW_ROWS: std::sync::OnceLock<Vec<VrRow>> = std::sync::OnceLock::new();
+        return AFW_ROWS.get_or_init(|| {
+            VR_ROWS.iter().copied().filter(|row| !matches!(row, VrRow::OfxrMode)).collect()
+        });
+    }
+    VR_ROWS
 }
 
 fn resolution_opt(s: &State) -> Option<usize> {
@@ -194,12 +204,13 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::StereoMode => vec![
             "Parallel (Depth 3D)".into(),
             "Converged (Depth 3D)".into(),
-            "True Stereo (AER)".into(),
+            "AER + PureDark AFW".into(),
             "Synced Stereo (Non-AER)".into(),
             "Mono (2D VR)".into(),
+            "AER + PureDark AFW + DLSS FG".into(),
         ],
         VrRow::OfxrMode => vec![
-            "Auto (DLSS-FG All Modes)".into(),
+            "Auto (DLSS-FG)".into(),
             "DLSS-FG (Optical Flow)".into(),
             "DLSS-FG (Game MVs)".into(),
             "Depth ASW (No DLSS-FG)".into(),
@@ -212,7 +223,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
                 None => "auto from headset Hz".to_owned(),
             };
             vec![
-                "Off (Uncapped)".into(),
+                if larp_gpu::vr::afw_fg_selected() { "Auto (1/2 with DLSS FG)".into() } else { "Off (Uncapped)".into() },
                 format!("1/2 Refresh ({})", at(2.0)),
                 format!("1/3 Refresh ({})", at(3.0)),
             ]
@@ -298,7 +309,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
             let Some(real_idx) = s.opts[o].wanted else { return default_pos };
             indices.iter().position(|&i| i == real_idx).unwrap_or(default_pos)
         }),
-        VrRow::StereoMode => (vr::stereo_mode() as usize).min(4),
+        VrRow::StereoMode => (vr::stereo_mode() as usize).min(5),
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
         VrRow::FgHalfLock => (vr::fps_lock_mode() as usize).min(2),
         VrRow::FoveatedDlss => nearest_u32(VR_FOV_DLSS_STEPS, vr::foveated_dlss_pct()),
@@ -446,8 +457,8 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::DisplayMode => ("VR Display Mode", "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small/Med/Large/IMAX)."),
         VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X and Xbox Series S (lighter graphics/LODs for higher FPS). Takes effect on next launch."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
-        VrRow::StereoMode => ("Stereo Projection", "Parallel/Converged Depth 3D, True Stereo (AER), Synced Stereo (Non-AER), or Mono 2D VR."),
-        VrRow::OfxrMode => ("Frame Gen / OFXR", "Auto/DLSS-FG modes also enable DLSS Frame Generation in Picture settings; Depth ASW / ATW Only disable FG."),
+        VrRow::StereoMode => ("Stereo Projection", "AER uses PureDark AFW. The experimental DLSS FG option interpolates each eye after AFW at 2x. Falls back to AFW if unavailable."),
+        VrRow::OfxrMode => ("Frame Gen / OFXR", "Select frame generation or reprojection for Depth 3D, Synced Stereo and Mono."),
         VrRow::FgHalfLock => ("FPS Lock (Refresh Divider)", "Caps the game's real FPS to the headset's live refresh divided by 2 or 3, read from OpenXR at any rate (72/80/90/96/100/120/144 Hz). 1/2 suits 2x frame generation or ASW; 1/3 suits 3x frame generation (e.g. OFXR Bridge). The game's own Frame-rate cap (60) still applies above it."),
         VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the eye-tracked/center fovea subrect for large GPU savings."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
@@ -1561,6 +1572,75 @@ fn show(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aer_menu_activates_afw_and_restores_frame_gen() {
+        use larp_gpu::vr;
+        // Menu confirmation writes settings. Isolate the file and global state.
+        const CHILD: &str = "LARP_TEST_AUTO_AFW";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("larp-afw-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, &root)
+                .env("LOCALAPPDATA", &root)
+                .output().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.as_os_str());
+        crate::settings::load(root.join("settings.ini"));
+        let mut guard = state();
+        let s = guard.as_mut().unwrap();
+        s.menu.page = VR_PAGE;
+        vr::set_stereo_mode(3);
+        vr::set_ofxr_mode(1);
+        assert!(vr_choices(s, VrRow::OfxrMode).iter().all(|v| !v.contains("AFW")));
+        assert_eq!(vr_choices(s, VrRow::StereoMode)[2], "AER + PureDark AFW");
+        s.menu.cursor[VR_PAGE] = VR_ROWS.iter().position(|r| matches!(r, VrRow::StereoMode)).unwrap();
+        for action in [CONFIRM, LEFT, CONFIRM] { act_on(s, action); }
+        assert!(vr::stereo_aer());
+        assert_eq!(vr::ofxr_mode(), 6);
+        assert!(!vr::ofxr_allow_dlssfg());
+        assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfxrMode)));
+        let saved = std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap();
+        assert!(saved.contains("stereo_mode = 2\n"));
+        assert!(saved.contains("ofxr_mode = 1\n"));
+        let rows = vr_rows_for(VR_PAGE);
+        assert!(rows.iter().any(|r| matches!(r, VrRow::AimEye)));
+        assert!(rows.iter().any(|r| matches!(r, VrRow::HandMarkers)));
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
+        vr_apply(s, VrRow::HandMarkers, 1);
+        vr_apply(s, VrRow::MenuScreen, 0);
+        vr_apply(s, VrRow::HudScale, 0);
+        vr_apply(s, VrRow::FgHalfLock, 2);
+        assert!(vr::hand_markers());
+        assert_eq!(vr::menu_screen_deg(), 30);
+        assert!((vr::hud_scale() - 0.30).abs() < f32::EPSILON);
+        assert_eq!(vr::fps_lock_mode(), 2);
+        assert_eq!(vr::ofxr_mode(), 6);
+        for action in [CONFIRM, RIGHT, CONFIRM] { act_on(s, action); }
+        assert!(vr::stereo_synced());
+        assert_eq!(vr::ofxr_mode(), 1);
+        assert!(vr::ofxr_allow_dlssfg());
+        assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfxrMode)));
+        assert_eq!(vr_choices(s, VrRow::StereoMode)[5], "AER + PureDark AFW + DLSS FG");
+        vr_apply(s, VrRow::StereoMode, 5);
+        assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
+        assert!(!vr::ofxr_allow_dlssfg()); // Never run pre-reconstruction FG.
+        assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
+        assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfxrMode)));
+        assert!(std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap().contains("stereo_mode = 5\n"));
+        vr_apply(s, VrRow::StereoMode, 2);
+        assert!(!vr::afw_fg_selected() && vr::stereo_aer());
+        vr_apply(s, VrRow::StereoMode, 3);
+        assert_eq!(vr::ofxr_mode(), 1);
+    }
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {

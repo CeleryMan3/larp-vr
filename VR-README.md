@@ -2,17 +2,77 @@
 
 A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on **[VODKA (`skuza-oss/vodka` v0.7.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
-> **No game files are included.** Supply your own game files (`Game` folder). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
+> **No game files are included.** Supply your own game files (`Game` folder). The core components — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — are bundled in the standalone release zip.
 
 ---
 
 ## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.9.6-standalone-win64.zip`** from the [Releases](../../releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
+2. Download and extract **`larp-vr-v0.9.6-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
+   - On first launch, choose **Y** to download the separate PureDark plugin directly from GitHub. The installer verifies both SHA-256 checksums. You can also run **`Install-PureDark-AFW.cmd`** later. Without the plugin, native AFW runs without frame generation.
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or the game executable) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
+
+## PureDark AFW for LARP VR v0.9.6
+
+**AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. Use DLSS Super Resolution or DLAA with a DLSS Frame Generation capable NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.
+
+1. Enable DLSS Super Resolution or DLAA. Use Auto or 1/2 refresh for 2x frame generation.
+2. For AFW alone, select **AER + PureDark AFW** in **F10 → VR → Stereo Projection**. AFW starts automatically. This original mode keeps DLSS frame generation off. Switching away restores the previous choice.
+3. Close the menu, enter head-tracked gameplay and check `%LOCALAPPDATA%\larp\vr.log`. The activation message and periodic `pd_afw=true` indicate that the DLL supplied the other eye. `afw=true` alone also includes native AFW. Menus and startup frames can report false.
+4. Existing AER settings (stereo_mode = 2) automatically activate AFW. The ofxr_mode setting stores the preference for other stereo modes. If an old file contains 5 or 6, the other modes start with Auto. For the v0.9.5 defaults, select **Synced Stereo (Non-AER)** and **Auto (DLSS-FG)**.
+
+### Experimental 2x frame generation
+
+Choose **AER + PureDark AFW + DLSS FG** at the end of **F10 → VR → Stereo Projection**. This is mode 5 (`LARP_VR_STEREO=afw_fg`). The original **AER + PureDark AFW** stays at mode 2. Both hide Frame Gen / OFXR. Leave the Picture frame-generation setting alone.
+
+This mode requires the supported PureDark DLL, NVIDIA DLSS Frame Generation support and `dlss\nvngx_dlssg.dll`. Use DLSS Super Resolution or DLAA. After PureDark reconstructs a stereo pair, separate DLSS FG contexts interpolate each eye using its own depth, camera and optical flow. The game’s raw vectors go to AFW only in this step because they point to the opposite eye. The UI is applied after interpolation.
+
+Leave **VR Advanced → FPS Lock** on **Auto** (the saved Off setting). While interpolation runs, Auto paces the game at half headset refresh to leave room for one intermediate pair per real frame. At 90 Hz this targets 45 game frames and 90 stereo submissions per second. An explicit 1/3 divider remains in force and can cause repeats. Actual performance depends on GPU headroom. The extra work can increase latency, memory use and motion artifacts.
+
+In head-tracked gameplay, check `%LOCALAPPDATA%\larp\vr.log` for **post-AFW DLSS FG 2x active** and an increasing `midpoints=` count. The older `fg=0` value tracks the pre-AFW generator, which stays off. Menus, missing guides, resets and discontinuities can skip interpolation. If initialization or evaluation fails, the renderer continues with AFW. Select mode 2 to disable interpolation at any time.
+
+For developers, run the ignored `combined_gpu_readback` test on a compatible GPU with the supported plugin beside the test executable and `LARP_DLSS_PATH` pointing to the DLSS directory. Set `LARP_TEST_FULL_SIZE=1` for 3072 × 2848 or `LARP_TEST_STILL=1` for a static edge. Run the test alone with a temporary LOCALAPPDATA so diagnostic logs stay separate.
+
+### AFW motion and FPS update
+
+Both AFW modes skip the extra single-depth translation after stereo reconstruction. OpenXR still handles rotational timewarp. The DLSS Super Resolution pass compensates for changes in jitter when sampling earlier movement and rejects unrelated depth at silhouettes. This does not remove trails already present in game effects, reflections or transparent surfaces.
+
+At 72 Hz the automatic divider targets 36 game FPS while post-AFW DLSS FG is active. The limiter filters intermittent longer OpenXR intervals. In F9, the first number is game FPS. The FG number (in parentheses on the larger panel) measures distinct real and intermediate stereo pairs successfully submitted to OpenXR over roughly 0.75 seconds. Repeats are excluded. It can be less than twice the game rate. The number only appears after intermediate frames have been submitted. It cannot measure what the headset compositor ultimately displays. The same rate appears as `post_fps` in the log.
+
+In head-tracked **Synced Stereo**, F9 reports stereo pairs per second. For example, 72 eye renders per second appear as 36 FPS and 27.8 ms per pair. The frame generation readout uses the same units. The FPS lock still controls individual game presents. AFW already delivers a stereo pair per game frame, so its rates are unchanged.
+
+### Moving edges
+
+The plugin receives backward motion from the current eye to the previous opposite eye. The renderer aligns depth and motion with upscaled color, rejects inconsistent samples at silhouettes and converts motion into output pixels. DLSS uses a different motion field for its same-eye history. It combines two consecutive motion samples when the previous surface matches in depth.
+
+To reduce trails, each warp clears the previous image. Pixels that were hidden from the source eye are filled from nearby background samples. Thin geometry, transparency and newly visible surfaces can still show seams. Full-resolution depth, motion and the additional color buffer increase GPU memory use and processing time.
+
+### Plugin compatibility
+
+The bridge targets the x64 DLL inside [UEVR nightly AFW beta 6](https://github.com/PureDark/UEVR/releases/download/UEVR_AFW_v1.0-beta.6/UEVR-nightly_AFW_v1.0-beta.6.zip). It loads only that file by SHA-256, from the executable directory. The RE9 and Veyra interfaces differ. The DLL is a separate PureDark component. The source archive and Git patch contain only the adapter and LARP changes. Anyone building from source can extract just `PDAFWPlugin.dll` from the linked archive beside `larp.exe`. Keep the third-party binary out of public source and release packages unless you have redistribution rights.
+
+Expected DLL SHA-256 is `5F3CFC38903AC438241A3C47CB4BC3AC329CB39B056E33A63C20045FE15336F9`.
+
+The adapter uses [Veyra's camera layout and history handling](https://github.com/PureDark/Veyra-GTA6Stereo3D/blob/6e36d91ceef375bc9590fe156a4f1a98bf12370a/src/pipeline/G6AfwPass.cpp) as a reference and speaks the [UEVR beta 6 interface](https://github.com/PureDark/UEVR/blob/fc8de1026622d42d0d1f76c3e9c8bb0d80b11035/dependencies/pd-afwmod/include/PDAFWPlugin.h). It supplies the current game camera and a second view offset by the signed headset baseline. Raw game motion uses the previous opposite eye. A fresh sequence starts with alternate-eye warping and switches to combined warping for consecutive frames. Repeated frames reuse the result. The final LARP pass applies headset motion and UI once. A scoped command-list adapter uses rectangular copies where beta 6 requests a whole-resource copy between differently sized textures.
+
+The plugin path requires valid reverse-Z depth, motion vectors and consecutive eye frames. A GPU pass reads the active render rectangle, converts 16-, 24- or 32-bit depth to R32_FLOAT and converts float or normalized motion vectors to R16G16_FLOAT. The PureDark inputs line in vr.log lists the source dimensions, DXGI formats, projection and signed eye separation. Unsupported inputs use native AFW when possible, then existing stereo compensation. Restart after resolution or graphics runtime changes. The DLL exposes no teardown or resize entry point. Runtime failures inside third-party code can still terminate the game.
+
+| Log code | Meaning |
+|---|---|
+| -1 | DLL missing, unreadable, wrong hash or failed to load |
+| -2 to -4 | Missing exports or initialization failure |
+| -5 or -6 | Unsupported color format or camera |
+| -7 | Queue or resolution changed. Restart the game |
+| -8 or -9 | Invalid output or plugin exception |
+| -10 | Input conversion shader or descriptor setup failed |
+| -11 | Active render rectangle exceeds the input textures |
+| -12 or -13 | Unsupported depth or motion format |
+
+For a GPU smoke test, build `scripts/pd_readback.cpp` using the instructions in the file. Run with --moving to check direction changes, coverage and vector scale. Use --near, --far, --d24 and --d32s8 to check eye separation with converted inputs, including padded depth. It exercises the actual DLL without a headset. Headset visual quality and game performance remain unverified.
+
 
 ### Optional: Updating an Existing LarpCity/VODKA Folder
 - Double-click **`Install-Over-LarpCity.cmd`** (or drag your existing folder onto it) to update `larp.exe`, `Launch-VR.cmd`, `D3D12\`, `dlss\`, `fsr\`, and `shader-replace\` (your original `larp.exe` is backed up to `larp.exe.bak`).
@@ -24,7 +84,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on 
 
 - **All-in-One Standalone Package** — Bundles `larp.exe`, DirectX 12 Agility SDK, NVIDIA DLSS (Super Resolution, Ray Reconstruction, Frame Generation, and DLSS 5 Neural Rendering), AMD FSR 3.1.6, and DXIL replacement shaders.
 - **Updated to VODKA v0.7.0** — Includes Radeon GPU support, background saves, camera controls, sparse alias-pool & streamed texture heap compaction (VRAM savings for 8 GB GPUs), GPU compute BC texture detiling, FIFO async submission, aligned DLSS reflection tiles, and DX12 pipeline upgrades.
-- **Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — Supports **Synced Sequential (default)**, **Alternating Eye (AER)**, **Halo-Free Depth 3D**, and **Virtual Screen** modes, with automatic live headset IPD from OpenXR, cutscene letterbox removal, and a single `FOV` slider (auto 1:1 horizontal FOV).
+- **Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — Supports **AER + PureDark AFW + DLSS FG (default)**, **Synced Sequential**, **Alternating Eye (AER)**, **Halo-Free Depth 3D**, and **Virtual Screen** modes, with automatic live headset IPD from OpenXR, cutscene letterbox removal, and a single `FOV` slider (auto 1:1 horizontal FOV).
 - **Eye-Tracked Foveated Rendering**:
   - **CheekyFoveated DLSS** — Runs DLSS (or DLAA) strictly on the eye-tracked foveal subrect with fast peripheral fill & feathering.
   - **Variable Rate Shading (VRS)** — Color-format-safe foveated VRS (skips integer Visibility Buffers and motion vectors to eliminate peripheral triangle artifacts).

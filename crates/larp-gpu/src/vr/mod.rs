@@ -13,6 +13,10 @@
 
 pub mod openxr;
 mod stereo;
+mod pd;
+pub(crate) mod cadence;
+#[cfg(test)]
+mod afw_fg_test;
 pub(crate) mod vrs;
 
 use std::io::Write;
@@ -87,14 +91,16 @@ static CAM_FOV_DEG: AtomicU32 = AtomicU32::new(95);
 static HFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(0);
 /// Unused legacy atomic kept for API compatibility (Vertical FOV is controlled by `CAM_FOV_DEG`).
 static VFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(95);
-/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = True Stereo (AER), 3 = Synced Stereo (Non-AER, default).
-static STEREO_MODE: AtomicU32 = AtomicU32::new(3);
+/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = AER + AFW, 3 = Synced Stereo,
+/// 4 = Mono, 5 = AER + AFW + post-reconstruction DLSS FG (default).
+static STEREO_MODE: AtomicU32 = AtomicU32::new(AFW_FG_STEREO);
 /// OFXR / VR Frame Reprojection mode:
-///   0 = Auto (Depth3D Game-MV FG, Synced/AER DLSS-FG Optical Flow)
+///   0 = Auto (Depth3D Game-MV FG, Synced DLSS-FG Optical Flow)
 ///   1 = DLSS-FG Optical Flow (OFA) — zero cross-eye MVs, pure per-eye RTX Optical Flow
 ///   2 = DLSS-FG (Game MVs) — Dual Per-Eye DLSS-FG using the title Motion Vectors
 ///   3 = Depth ASW (PureDark) — 3D depth-based translational ASW (FG off in True Stereo)
 ///   4 = ATW Only (Off) — pure OpenXR hardware rotational ATW (FG & ASW off in True Stereo)
+/// Legacy AFW settings (5/6) migrate to Auto. AER now selects AFW independently.
 static OFXR_MODE: AtomicU32 = AtomicU32::new(0);
 static AER_SWAP_EYES: AtomicBool = AtomicBool::new(false);
 static AER_EYE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -480,11 +486,23 @@ pub(crate) fn fps_lock_period() -> Option<std::time::Duration> {
         return None;
     }
     let div = match fps_lock_mode() {
+        // A generated midpoint and its real pair need two display slots.
+        // Preserve explicit dividers and never write the override to the INI.
+        0 if afw_fg_selected() && crate::dlssfg::afw::running() => 2,
         1 => 2,
         2 => 3,
         _ => return None,
     };
     display_period().map(|p| p * div)
+}
+
+fn lock_label() -> &'static str {
+    match fps_lock_mode() {
+        1 => "1/2",
+        2 => "1/3",
+        _ if afw_fg_selected() && crate::dlssfg::afw::running() => "auto 1/2",
+        _ => "off",
+    }
 }
 
 /// Reads `console_profile` from `vr_settings.ini` at boot before the title starts.
@@ -600,12 +618,13 @@ pub fn active() -> bool {
             let fov_scale = parse_f32_env("LARP_VR_FOV_SCALE", 1.00, 0.5, 2.5);
             let cam_fov = parse_f32_env("LARP_VR_CAM_FOV", 95.0, 0.0, 115.0);
             let stereo_mode = match std::env::var("LARP_VR_STEREO").ok().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(ref s) if s == "afw_fg" || s == "5" => 5u32,
                 Some(ref s) if s == "mono" || s == "flat" || s == "2d" || s == "4" => 4u32,
                 Some(ref s) if s == "synced" || s == "seq" || s == "3" => 3u32,
-                Some(ref s) if s == "aer" || s == "true" || s == "geo" || s == "2" => 2u32,
+                Some(ref s) if s == "aer" || s == "afw" || s == "true" || s == "geo" || s == "2" => 2u32,
                 Some(ref s) if s == "converged" || s == "1" => 1u32,
                 Some(ref s) if s == "parallel" || s == "0" => 0u32,
-                _ => if parse_bool_env("LARP_VR_CONVERGED", false) { 1u32 } else { 3u32 },
+                _ => if parse_bool_env("LARP_VR_CONVERGED", false) { 1u32 } else { AFW_FG_STEREO },
             };
             let head_gain = parse_f32_env("LARP_VR_HEAD_GAIN", 1.50, 0.25, 6.0);
             let atw_ms = parse_f32_env("LARP_VR_ATW_MS", 35.0, 0.0, 120.0);
@@ -720,7 +739,7 @@ pub fn save_settings() {
          hand_markers = {}\n\
          menu_screen_deg = {}\n",
         stereo_mode(),
-        ofxr_mode(),
+        OFXR_MODE.load(Ordering::Relaxed),
         u8::from(aer_swap_eyes()),
         hfov_clamp_deg(),
         vfov_clamp_deg(),
@@ -1041,11 +1060,27 @@ pub fn set_vfov_clamp_deg(deg: u32) {
 pub fn stereo_mode() -> u32 {
     STEREO_MODE.load(Ordering::Relaxed)
 }
+const AFW_MODE: u32 = 6;
+const AFW_FG_STEREO: u32 = 5;
+pub fn afw_fg_selected() -> bool {
+    stereo_mode() == AFW_FG_STEREO
+}
+
+fn frame_gen_preference(mode: u32) -> u32 {
+    if mode <= 4 { mode } else { 0 }
+}
+
+// Derive the effective mode on every path, including startup and INI reload.
+// Never write the temporary AER override over the user's other modes' preference.
+fn effective_ofxr(stereo: u32, preference: u32) -> u32 {
+    if matches!(stereo, 2 | AFW_FG_STEREO) { AFW_MODE } else { preference }
+}
+
 pub fn ofxr_mode() -> u32 {
-    OFXR_MODE.load(Ordering::Relaxed)
+    effective_ofxr(stereo_mode(), OFXR_MODE.load(Ordering::Relaxed))
 }
 pub fn set_ofxr_mode(mode: u32) {
-    OFXR_MODE.store(mode.min(4), Ordering::Relaxed);
+    OFXR_MODE.store(frame_gen_preference(mode), Ordering::Relaxed);
 }
 /// Whether DLSS Frame Generation should run in the current VR OFXR mode (consistent across ALL
 /// VR stereo modes: Depth 3D, True Stereo AER, Synced Sequential, and Mono 2D VR).
@@ -1066,13 +1101,13 @@ pub fn ofxr_allow_asw() -> bool {
     ofxr_mode() != 4
 }
 pub fn set_stereo_mode(mode: u32) {
-    STEREO_MODE.store(mode.min(4), Ordering::Relaxed);
+    STEREO_MODE.store(mode.min(AFW_FG_STEREO), Ordering::Relaxed);
 }
 pub fn stereo_converged() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 1
 }
 pub fn stereo_aer() -> bool {
-    STEREO_MODE.load(Ordering::Relaxed) == 2
+    matches!(stereo_mode(), 2 | AFW_FG_STEREO)
 }
 pub fn stereo_synced() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 3
@@ -1082,7 +1117,7 @@ pub fn stereo_mono() -> bool {
 }
 /// True when either True Geometric Stereo mode (AER or Synced Sequential) is active.
 pub fn stereo_true() -> bool {
-    matches!(STEREO_MODE.load(Ordering::Relaxed), 2 | 3)
+    matches!(stereo_mode(), 2 | 3 | AFW_FG_STEREO)
 }
 pub fn synced_next_pass() -> u32 {
     let next = SYNCED_PASS.fetch_add(1, Ordering::AcqRel) & 1;
@@ -1543,7 +1578,11 @@ pub fn clear_head_delta() {
 
 #[derive(Clone)]
 pub(crate) struct DepthSnapshot {
-    pub depth: Option<ID3D12Resource>,
+    pub depth: Option<Arc<ID3D12Resource>>,
+    pub motion: Option<Arc<ID3D12Resource>>,
+    pub motion_scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub vectors_jittered: bool,
     pub render: [u32; 2],
     pub near: f32,
     pub far: f32,
@@ -1558,65 +1597,82 @@ pub(crate) struct DepthSnapshot {
     pub seq: u64,
 }
 
-const DEPTH_RING_SLOTS: usize = 4;
+// The producer, pending eye queues and VR GPU submission each hold a lease.
+type CopyPool = Mutex<Vec<Arc<ID3D12Resource>>>;
+static VR_DEPTH_RING: CopyPool = Mutex::new(Vec::new());
+static VR_MOTION_RING: CopyPool = Mutex::new(Vec::new());
 
-struct VrDepthRing {
-    ring: [Option<ID3D12Resource>; DEPTH_RING_SLOTS],
-    dims: (u32, u32, i32, i32),
-    next: usize,
+pub(crate) fn afw_enabled() -> bool {
+    stereo_aer() && crate::dlssfg::generated_each() == 0
 }
 
-unsafe impl Send for VrDepthRing {}
+pub(crate) fn valid_afw_vectors(vectors: &ID3D12Resource, render: [u32; 2]) -> bool {
+    let d = unsafe { vectors.GetDesc() };
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1 && d.MipLevels == 1 && d.DepthOrArraySize == 1
+        && render[0] > 0 && render[1] > 0
+        && d.Width >= u64::from(render[0]) && d.Height >= render[1]
+        && stereo::motion_format(d.Format).is_some()
+}
 
-static VR_DEPTH_RING: Mutex<Option<VrDepthRing>> = Mutex::new(None);
+fn afw_pair(old: &DepthSnapshot, new: &DepthSnapshot) -> bool {
+    old.seq.checked_add(1) == Some(new.seq)
+        && old.render == new.render
+        && old.depth_inverted == new.depth_inverted
+        && (old.fov_rad - new.fov_rad).abs() < 0.01
+        && (old.near - new.near).abs() < 0.001
+        && old.depth.is_some() && new.depth.is_some()
+        && new.motion.is_some()
+}
+
 static LATEST_DEPTH: Mutex<Option<DepthSnapshot>> = Mutex::new(None);
 
-/// Copies the title's depth buffer directly into VR's own private 4-slot depth ring right inside
-/// `dlssfg::dispatched` (where `src_depth` is ALREADY in `COPY_SOURCE`), so VR NEVER touches
-/// `dlssfg`'s `copies.depth` (preventing DLSS-FG shadow flicker AND cross-queue GPU crashes!).
-pub(crate) fn record_depth_copy(
+pub(crate) fn record_vr_copy(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
-    src_depth: &ID3D12Resource,
-) -> Option<ID3D12Resource> {
-    if !needs_depth_copy() {
-        return None;
-    }
-    let desc = unsafe { src_depth.GetDesc() };
-    let dw = desc.Width as u32;
-    let dh = desc.Height;
-    let dfmt = desc.Format;
-    let dflags = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-
-    let mut guard = VR_DEPTH_RING.lock().unwrap_or_else(|e| e.into_inner());
-    let ring = guard.get_or_insert_with(|| VrDepthRing {
-        ring: std::array::from_fn(|_| None),
-        dims: (0, 0, 0, 0),
-        next: 0,
+    src: &ID3D12Resource,
+    motion: bool,
+) -> Option<Arc<ID3D12Resource>> {
+    let desc = unsafe { src.GetDesc() };
+    let flags = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    // The VR copy is sampled as an SRV even when the game supplied a typed DSV.
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let format = match desc.Format {
+        DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_TYPELESS,
+        DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32G8X24_TYPELESS,
+        other => other,
+    };
+    let pool = if motion { &VR_MOTION_RING } else { &VR_DEPTH_RING };
+    let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
+    // Two six-frame queues plus in-flight work. Skip under pressure instead of
+    // overwriting an input still being sampled on another command queue.
+    slots.retain(|res| {
+        let d = unsafe { res.GetDesc() };
+        d.Width == desc.Width && d.Height == desc.Height && d.Format == format
+            && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == flags
     });
-    if ring.dims != (dw, dh, dfmt.0, dflags.0) {
-        ring.ring = std::array::from_fn(|_| None);
-        ring.dims = (dw, dh, dfmt.0, dflags.0);
-    }
-    let slot = ring.next;
-    ring.next = (slot + 1) % DEPTH_RING_SLOTS;
-    if ring.ring[slot].is_none() {
-        match create_copy_texture_with_flags(device, dw, dh, dfmt, dflags) {
-            Ok(tex) => ring.ring[slot] = Some(tex),
-            Err(e) => {
-                tracing::warn!(error = %e, "vr: depth ring texture create failed");
-                return None;
-            }
+    let dst = if let Some(idle) = slots.iter().find(|r| Arc::strong_count(r) == 1) {
+        idle.clone()
+    } else {
+        if slots.len() >= 16 {
+            return None;
         }
-    }
-    let dst = ring.ring[slot].as_ref()?.clone();
+        let tex = Arc::new(create_copy_texture_with_flags(
+            device, desc.Width as u32, desc.Height, format, flags,
+        ).ok()?);
+        slots.push(tex.clone());
+        tex
+    };
+    drop(slots);
     unsafe {
         list.ResourceBarrier(&[transition(
             &dst,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )]);
-        list.CopyResource(&dst, src_depth);
+        list.CopyResource(dst.as_ref(), src);
         list.ResourceBarrier(&[transition(
             &dst,
             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -2354,6 +2410,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     // (a flicker lets the first-person anchor absorb the body catch-up: the view drifts in yaw).
     let mut stick_latched = false;
     let mut last_game_pitch: Option<f32> = None;
+    let mut gpu_inputs = Vec::<DepthSnapshot>::new();
+    let mut post = crate::dlssfg::afw::Interpolator::default();
+    let mut post_frames = 0u64;
+    let mut period = cadence::Period::default();
+    let mut meter = cadence::Meter::default();
+    let mut last_midpoint = false;
     let mut prev_asw_left: Option<(u64, [f32; 3])> = None;
     let mut smooth_asw_vel: [f32; 3] = [0.0; 3];
     let mut recenter_level_frames: u32 = 0;
@@ -2552,7 +2614,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             hold_pos = head_pos;
         }
         if frame.predicted_display_period > 0 {
-            let ns = (frame.predicted_display_period as u64).clamp(5_000_000, 25_000_000);
+            let ns = period.observe(frame.predicted_display_period as u64, stereo_aer());
             let was = DISPLAY_PERIOD_NS.swap(ns, Ordering::Relaxed);
             // A runtime's spacewarp (VD SSW, ASW) may halve the app's rate: log what it reports.
             if was == 0 || (was as i64 - ns as i64).unsigned_abs() > 200_000 {
@@ -2560,7 +2622,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     "vr: headset frame period {:.2} ms ({:.1} Hz), FPS lock {}",
                     ns as f64 * 1e-6,
                     1e9 / ns as f64,
-                    match fps_lock_mode() { 1 => "1/2", 2 => "1/3", _ => "off" }
+                    lock_label()
                 ));
             }
         }
@@ -2841,11 +2903,20 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     windows::Win32::System::Threading::WaitForSingleObject(fence_event, 2000);
                 }
             }
+            if unsafe { fence.GetCompletedValue() } >= fence_val {
+                gpu_inputs.clear();
+            }
             mailbox.active_slot.store(u32::MAX, Ordering::Release);
             mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
             mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
         }
 
+        let post_selected = afw_fg_selected();
+        if !post_selected && gpu_inputs.is_empty() && post.has_resources() {
+            meter.publish(elapsed_ms(), None);
+            post = Default::default();
+            last_midpoint = false;
+        }
         // Snapshot latest ALREADY-COMPLETED game frame(s) so `vr_queue` NEVER stalls waiting on
         // the title's 25-40 ms main graphics queue! Every 72/90Hz OpenXR frame finishes in < 0.5 ms!
         let copy_done = unsafe { mailbox.copy_fence.GetCompletedValue() };
@@ -2857,6 +2928,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             q.iter().rev().find(|f| f.fence_val <= copy_done).cloned().or_else(|| q.front().cloned())
         };
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
+        let mut afw_old = None;
         let aer_pair = if use_aer {
             let mut g = mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
             let (ready_l, ready_r) = if stereo_synced() {
@@ -2908,10 +2980,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     mailbox.active_aer_slots[1].store(fr.slot as u32, Ordering::Release);
                     let stale_eye: u32 = if fl.fence_val < fr.fence_val { 0 } else { 1 };
                     let (stale, fresh) = if stale_eye == 0 { (fl, fr) } else { (fr, fl) };
+                    if afw_enabled() && fresh.pose_ms.saturating_sub(stale.pose_ms) <= 80
+                        && let (Some(old), Some(new)) = (&stale.depth, &fresh.depth)
+                        && afw_pair(old, new)
+                    {
+                        afw_old = Some(old.clone());
+                    }
                     let dt_game_ms = fresh.pose_ms.saturating_sub(stale.pose_ms).clamp(8, 80);
                     let mut asw_l = [0.0f32; 3];
                     let mut asw_r = [0.0f32; 3];
-                    if crate::dlssfg::generated_each() == 0 && ofxr_allow_asw() {
+                    if afw_old.is_none() && crate::dlssfg::generated_each() == 0 && ofxr_allow_asw() {
                         // Compute smooth camera-local velocity strictly from consecutive LEFT-eye
                         // frames (`fl_curr - fl_prev`) instead of cross-eye `fl - fr`, so Synced
                         // Sequential (`dt = 0` on Pass 1) never oscillates between 0 and 2x or
@@ -3025,6 +3103,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         };
 
         let mut atw_render_q = head_q;
+        let mut midpoint_q = None;
+        let mut submitted_pair = None;
         if let Some((color, color_r, ui_tex, format, src_w, src_h, depth_snap, live_fov_rad, copy_val, pose_ms_l, pose_ms_r, stamped_l, stamped_r, dt_game_ms, asw_l, asw_r, asw_stale)) = src_snap {
             last_game_pitch = depth_snap.as_ref().and_then(|d| d.game_pitch_rad).or_else(|| {
                 crate::dlssfg::current_camera().and_then(|cam| {
@@ -3068,6 +3148,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         let q_r = stamped_r.unwrap_or_else(|| lookup_pose_at(raw_r, head_q));
                         let (q_stale, q_fresh) = if asw_stale == 0 { (q_l, q_r) } else { (q_r, q_l) };
                         atw_render_q = q_fresh;
+                        if post_selected { midpoint_q = Some(q_nlerp(q_stale, q_fresh, 0.5)); }
                         if asw_stale < 2 && pose_ms_l != pose_ms_r {
                             let q_no_roll = |q: XrQuaternionf| {
                                 let (_, _, r) = quat_to_ypr(q);
@@ -3242,6 +3323,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             if EDGE_GUIDE.load(Ordering::Relaxed) {
                 flags |= F_EDGE_GUIDE;
             }
+            let afw = afw_old.as_ref().zip(depth_snap.as_ref());
+            if afw.is_some() {
+                flags |= stereo::F_AFW;
+            }
             let has_depth_tex = depth_snap.as_ref().is_some_and(|d| d.depth.is_some());
             if color_r.is_some() {
                 flags |= F_AER;
@@ -3378,7 +3463,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 flags,
                 tag_hi: 0,
                 far_z: depth_snap.as_ref().map_or(10000.0, |d| d.far.max(1.0)),
-                conv_px: if stereo_converged() && (flags & F_FLAT) == 0 { (k / 3.0).min(cap * 0.45) } else { 0.0 },
+                // In AER the Depth 3D convergence and aiming offsets are unused.
+                conv_px: if let Some((_, d)) = afw { d.motion_scale[0] } else if stereo_converged() && (flags & F_FLAT) == 0 { (k / 3.0).min(cap * 0.45) } else { 0.0 },
                 asw_l,
                 asw_stale_eye: asw_stale,
                 asw_r,
@@ -3389,31 +3475,65 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 // HUD centering is now applied directly on the title's 3840x2160 HUD render pass in
                 // `draw.rs::hud_viewport()` (covers both SDR & HDR without double-shrinking).
                 ui_scale: 1.0,
-                aim_shift: aim_shift_cur,
+                aim_shift: afw.map_or(aim_shift_cur, |(_, d)| d.motion_scale[1]),
                 hand_r,
                 hand_l,
                 eye_half,
+                afw_baseline: if aer_swap_eyes() { -ipd_m } else { ipd_m },
             };
 
             let xr_eye_l = &xr.eyes[0].images[frame.image_indices[0] as usize];
             let xr_eye_r = &xr.eyes[1].images[frame.image_indices[1] as usize];
             let depth_seq = depth_snap.as_ref().map_or(0, |d| d.seq);
 
+            let mut pd_active = false;
+            let mut midpoint = false;
             let rec = (|| -> Result<bool, String> {
                 unsafe {
                     allocator.Reset().map_err(|e| format!("alloc reset: {e}"))?;
                     list.Reset(&allocator, None).map_err(|e| format!("list reset: {e}"))?;
                 }
+                let mut c = constants;
+                let mut left = &color;
+                let mut right = color_r.as_ref();
+                let reconstructed;
+                let generated;
+                if stereo_aer() && let Some((_, fresh)) = afw && let Some(r) = right {
+                    let current = if asw_stale == 0 { r } else { left };
+                    reconstructed = pd::record(&device, &vr_queue, &list, current, fresh, &c);
+                    if let Some(other) = &reconstructed {
+                        if asw_stale == 0 { left = other; } else { right = Some(other); }
+                        if post_selected {
+                            generated = pd::interpolate(&mut post, &list, fresh, &c);
+                            // Never chain two intermediate submissions if a new title
+                            // frame arrived early. Repeated snapshots show the real pair.
+                            if let Some(pair) = &generated && !last_midpoint {
+                                left = &pair[0];
+                                right = Some(&pair[1]);
+                                midpoint = true;
+                            }
+                        }
+                        // Keep F_AFW to bypass the one-depth translation pass.
+                        // No stale eye remains, so neither eye runs native gather.
+                        c.asw_stale_eye = 2;
+                        pd_active = true;
+                    }
+                }
+                if post_selected && !pd_active { post.interrupt(); }
                 let hit = stereo.record(
                     &device,
                     &list,
-                    &color,
-                    color_r.as_ref(),
-                    depth_snap.as_ref().and_then(|d| d.depth.as_ref()),
+                    left,
+                    right,
+                    depth_snap.as_ref().and_then(|d| d.depth.as_deref()),
+                    afw.and_then(|(_, d)| d.motion.as_deref()),
+                    afw.and_then(|(old, _)| old.depth.as_deref()),
                     ui_tex.as_ref(),
                     [xr_eye_l, xr_eye_r],
-                    constants,
-                    copy_val,
+                    c,
+                    // The generated and real pair have the same source ID.
+                    // A zero ID bypasses the cache and cannot match the next real pair.
+                    if midpoint { 0 } else { copy_val },
                     depth_seq,
                 )?;
                 unsafe { list.Close().map_err(|e| format!("list close: {e}"))? };
@@ -3441,6 +3561,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         let _ = vr_queue.Signal(&fence, fence_val);
                     }
                 }
+                if post_selected { submitted_pair = Some((copy_val, midpoint)); }
+                last_midpoint = midpoint;
+                if midpoint {
+                    post_frames += 1;
+                    atw_render_q = midpoint_q.unwrap_or(atw_render_q);
+                }
+                gpu_inputs.extend(depth_snap.iter().cloned());
+                gpu_inputs.extend(afw_old.iter().cloned());
                 let n = FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1;
                 if pace_last_copy != 0 {
                     if copy_val == pace_last_copy {
@@ -3458,7 +3586,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 if n % 300 == 0 {
                     vr_log(&format!(
                         "vr: pacing (last 300 submits): repeats={pace_repeats}, skipped={pace_skipped}, longest repeat run={pace_run_max}, lock={}",
-                        match fps_lock_mode() { 1 => "1/2", 2 => "1/3", _ => "off" }
+                        lock_label()
                     ));
                     pace_repeats = 0;
                     pace_skipped = 0;
@@ -3470,14 +3598,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let fg_gen = FG_GEN_COPIES.load(Ordering::Relaxed);
                     let fg_real = FG_REAL_COPIES.load(Ordering::Relaxed);
                     let fg_each = crate::dlssfg::generated_each();
+                    let shown = cadence::shown_fps().unwrap_or(0.0);
                     let off = six_dof_offset();
                     let (gaze, et) = eye_gaze_uv();
                     vr_log(&format!(
-                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, fg={fg_each} [gen={fg_gen}/real={fg_real}], cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={})",
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, afw={}, pd_afw={pd_active}, post_fg_selected={post_selected}, midpoints={post_frames}, post_fps={shown:.1}, fg={fg_each} [gen={fg_gen}/real={fg_real}], cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={})",
                         vfov.to_degrees(),
                         head_on,
                         stereo_mode(),
-                        ofxr_mode(),
+                        ofxr_mode(), afw.is_some(),
                         foveated_dlss_pct(),
                         vrs_mode(),
                         u8::from(et),
@@ -3503,6 +3632,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             vr_log(&format!("vr: OpenXR end_frame failed: {e}"));
             tracing::warn!(error = %e, "vr: OpenXR end_frame failed");
         } else {
+            if post_selected { meter.publish(elapsed_ms(), submitted_pair); }
             static LOGGED_END: AtomicBool = AtomicBool::new(false);
             if !LOGGED_END.swap(true, Ordering::Relaxed) {
                 vr_log("vr: first xrEndFrame succeeded!");
@@ -3510,12 +3640,30 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         }
     }
 
+    meter.publish(elapsed_ms(), None);
+    // NGX feature destruction must follow the last recorded evaluation.
+    if post.has_resources() && fence_val != 0 && unsafe { fence.GetCompletedValue() } < fence_val {
+        unsafe { let _ = fence.SetEventOnCompletion(fence_val, Default::default()); }
+    }
     HEAD_LIVE.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aer_controls_afw_without_overwriting_the_frame_gen_preference() {
+        for saved in 0..=6 {
+            let pref = frame_gen_preference(saved);
+            assert_eq!(pref, if saved <= 4 { saved } else { 0 });
+            assert_eq!(effective_ofxr(2, pref), AFW_MODE);
+            assert_eq!(effective_ofxr(5, pref), AFW_MODE);
+            for other in [0, 1, 3, 4] {
+                assert_eq!(effective_ofxr(other, pref), pref);
+            }
+        }
+    }
 
     #[test]
     fn quat_ypr_identity_and_yaw_sign() {

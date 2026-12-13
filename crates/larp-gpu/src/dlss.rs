@@ -1860,7 +1860,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let stereo_mvec_on = *STEREO_MVEC_ENABLED.get_or_init(|| {
             std::env::var("LARP_VR_STEREO_MVEC").map_or(true, |v| v.trim() != "0")
         });
-        let (eye, sr_vectors, sr_vectors_hold) = if stereo_mvec_on && crate::vr::active() && crate::vr::stereo_synced() {
+        let afw = crate::vr::active() && crate::vr::afw_enabled();
+        let (eye, sr_vectors, sr_vectors_hold) = if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
             if let (Some(dres), Some(mvres)) = (depth_res.as_ref(), vectors_res.as_ref()) {
                 if let Some((cam_eye, fixed_mv)) = stereo_mvec::fix(
                     &list.list,
@@ -1872,6 +1873,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     fov,
                     depth_inverted,
                     reset,
+                    afw,
+                    jitter,
+                    ctx.flags & FFX_MV_JITTERED != 0,
                 ) {
                     let ptr = fixed_mv.as_raw();
                     (cam_eye, ptr, Some(fixed_mv))
@@ -1890,6 +1894,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let eye_dispatch = ctx.eye_dispatches[eye].fetch_add(1, Relaxed) + 1;
         SR_DISPATCH_COUNT.fetch_add(1, Relaxed);
         let eval_frame_ms = if frame_ms.is_finite() && frame_ms > 0.5 { frame_ms } else { 16.667 };
+        // Each AER SR context sees only every other simulation frame.
+        let eval_frame_ms = if afw && sr_vectors_hold.is_some() { eval_frame_ms * 2.0 } else { eval_frame_ms };
         let wanted_render = request.render;
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
         let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
@@ -2017,7 +2023,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
-            let base_reset = reset || crate::rr::switching(false);
+            let base_reset = reset || crate::rr::switching(false) || (afw && stereo_mvec_on && sr_vectors_hold.is_none());
             let subrect_moved = if let Some(r) = fov_rect {
                 let packed_base = (u64::from(r.ren_base[0]) << 32) | u64::from(r.ren_base[1]);
                 let prev = feature.last_subrect_base.swap(packed_base, Relaxed);
@@ -3034,7 +3040,7 @@ mod stereo_mvec {
     use windows::core::s;
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=2))"
+#define RS "RootConstants(num32BitConstants=42, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=2))"
 
 cbuffer PC : register(b0) {
     row_major float4x4 m_true;   // curr_eye_clip -> prev_same_eye_clip
@@ -3044,12 +3050,14 @@ cbuffer PC : register(b0) {
     float mv_scale_x;
     float mv_scale_y;
     uint depth_inverted;
-    uint _pad0;
-    uint _pad1;
+    uint alternating;
+    uint history_valid;
     uint _pad2;
+    float2 history_offset;
 };
 
 Texture2D<float>  src_depth : register(t0);
+Texture2D<float4> prev_flow : register(t2);
 Texture2D<float4> src_aux   : register(t1); // Left: game MVs; Right: pass0_cache (mv_obj_px.xy, depth_L, 1)
 RWTexture2D<float2> dst_mv  : register(u0);
 RWTexture2D<float4> dst_cache : register(u1); // Written on Left pass only
@@ -3091,8 +3099,42 @@ void CS_FixLeft(uint3 tid : SV_DispatchThreadID) {
         mv_obj_px = float2(0.0, 0.0);
     }
 
-    dst_cache[p] = float4(mv_obj_px.x, mv_obj_px.y, d, mv_game_px.x);
     float2 mv_fixed_px = mv_static_true_px + mv_obj_px;
+    if (alternating != 0) {
+        // AER advances twice per eye. Compose consecutive backward flows at
+        // the reprojected coordinate, including changes in object velocity.
+        bool valid = all(isfinite(mv_game_px)) && all(abs(mv_game_px) < ren_sz);
+        dst_cache[p] = float4(valid ? mv_game_px : float2(0,0), d, valid ? 1.0 : 0.0);
+        float2 prev = float2(p) + 0.5 + mv_game_px + history_offset;
+        if (history_valid != 0 && valid && all(prev >= 0) && all(prev < ren_sz)) {
+            // At a silhouette the nearest texel can belong to a different
+            // surface. Pick the closest depth-compatible tap, never blend
+            // opposing motion vectors across that edge.
+            float tolerance = max(1e-5, 0.04 * abs(d_wrong));
+            float4 old = prev_flow.Load(int3(int2(prev), 0));
+            if (old.w < 0.5 || abs(old.z - d_wrong) > tolerance) {
+                float best = 1.0;
+                int2 base = int2(floor(prev - 0.5));
+                [unroll] for (int i = 0; i < 4; ++i) {
+                    int2 tap = base + int2(i & 1, i >> 1);
+                    float2 delta = float2(tap) + 0.5 - prev;
+                    float score = dot(delta, delta);
+                    float4 candidate = prev_flow.Load(int3(tap, 0));
+                    if (candidate.w > 0.5 && abs(candidate.z - d_wrong) <= tolerance && score < best) {
+                        old = candidate;
+                        best = score;
+                    }
+                }
+            }
+            if (old.w > 0.5 && abs(old.z - d_wrong) <= tolerance) {
+                float2 combined = mv_game_px + old.xy;
+                if (all(isfinite(combined)) && all(abs(combined) < ren_sz))
+                    mv_fixed_px = combined;
+            }
+        }
+    } else {
+        dst_cache[p] = float4(mv_obj_px, d, mv_game_px.x);
+    }
     dst_mv[p] = mv_fixed_px / mv_scale;
 }
 
@@ -3221,13 +3263,14 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         mv_scale_x: f32,
         mv_scale_y: f32,
         depth_inverted: u32,
-        _pad0: u32,
-        _pad1: u32,
+        alternating: u32,
+        history_valid: u32,
         _pad2: u32,
+        history_offset: [f32; 2],
     }
 
     const TABLES: u32 = 64;
-    const TABLE_SLOTS: u32 = 4; // t0, t1, u0, u1
+    const TABLE_SLOTS: u32 = 5; // t0, t1, t2, u0, u1
     const RING_SLOTS: usize = 6;
 
     struct Pass {
@@ -3250,6 +3293,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         size: [u32; 2],
         dst_ring: [ID3D12Resource; RING_SLOTS],
         pass0_cache: ID3D12Resource,
+        previous: Option<ID3D12Resource>,
         ring_idx: usize,
     }
 
@@ -3258,6 +3302,8 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         bufs: Option<Buffers>,
         prev_eye: [Option<View>; 2],
         last_any: Option<View>,
+        afw: bool,
+        history: Option<(usize, [u32; 2], f32, [f32; 2])>,
         pass0_ready: bool,
     }
 
@@ -3267,6 +3313,8 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         bufs: None,
         prev_eye: [None, None],
         last_any: None,
+        afw: false,
+        history: None,
         pass0_ready: false,
     });
     static LOGGED_FIRST: AtomicBool = AtomicBool::new(false);
@@ -3387,6 +3435,9 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         fov: f32,
         depth_inverted: bool,
         reset: bool,
+        afw: bool,
+        jitter: [f32; 2],
+        vectors_jittered: bool,
     ) -> Option<(usize, ID3D12Resource)> {
         let cam = crate::dlssfg::current_camera()?;
         let curr_view = View::of(&cam, planes, fov, depth_inverted)?;
@@ -3410,7 +3461,9 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             let dz = curr_view.to_world[3][2] - la.to_world[3][2];
             dx * dx + dy * dy + dz * dz > 64.0 // > 8 m single-frame camera cut
         });
-        if reset || jumped {
+        let prior = st.history.take();
+        if reset || jumped || st.afw != afw {
+            st.afw = afw;
             st.prev_eye = [None, None];
             st.last_any = Some(curr_view);
             st.prev_eye[eye] = Some(curr_view);
@@ -3426,7 +3479,10 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         st.prev_eye[eye] = Some(curr_view);
         st.last_any = Some(curr_view);
 
-        let (m_true, m_aux) = if eye == 0 {
+        // Both AER eyes advance the simulation. Only synced right borrows
+        // object motion from a frozen left pass.
+        let live = afw || eye == 0;
+        let (m_true, m_aux) = if live {
             let (Some(ps), Some(la)) = (prev_same, last_any) else {
                 st.pass0_ready = false;
                 return None;
@@ -3450,16 +3506,35 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             }
             let dst_ring: [ID3D12Resource; RING_SLOTS] = ring.try_into().ok()?;
             let pass0_cache = make_uav_tex(device, tex_w, tex_h, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-            st.bufs = Some(Buffers { size: [tex_w, tex_h], dst_ring, pass0_cache, ring_idx: 0 });
-            if eye == 1 {
+            st.bufs = Some(Buffers { size: [tex_w, tex_h], dst_ring, pass0_cache, previous: None, ring_idx: 0 });
+            if !live {
                 st.pass0_ready = false;
                 return None;
             }
         }
-        if eye == 0 {
-            st.pass0_ready = true;
+        if live {
+            st.pass0_ready = !afw;
+        }
+        // With unjittered game velocities, convert between the two jittered
+        // render grids only for lookup. Never add jitter to the output flow.
+        let jitter = jitter.map(|j| if j.is_finite() { j.clamp(-1.0, 1.0) } else { 0.0 });
+        let history_offset = match prior {
+            Some((_, _, _, prev)) if afw && !vectors_jittered => [jitter[0] - prev[0], jitter[1] - prev[1]],
+            _ => [0.0; 2],
+        };
+        let history_valid = afw && !need_alloc && prior.is_some_and(|(last, dims, prev_fov, _)| {
+            last != eye && dims == render && (prev_fov - fov).abs() < 0.01
+        });
+        if afw {
+            let bufs = st.bufs.as_mut()?;
+            if bufs.previous.is_none() {
+                bufs.previous = Some(make_uav_tex(device, tex_w, tex_h, DXGI_FORMAT_R16G16B16A16_FLOAT)?);
+            }
+            std::mem::swap(&mut bufs.pass0_cache, bufs.previous.as_mut()?);
+            st.history = Some((eye, render, fov, jitter));
         }
         let bufs = st.bufs.as_mut()?;
+        let previous = bufs.previous.clone();
         let dst_mv = bufs.dst_ring[bufs.ring_idx].clone();
         bufs.ring_idx = (bufs.ring_idx + 1) % RING_SLOTS;
         let pass0_cache = bufs.pass0_cache.clone();
@@ -3482,8 +3557,8 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
                 Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
             },
         };
-        let aux_srv_res = if eye == 0 { mv_res } else { &pass0_cache };
-        let aux_srv_fmt = if eye == 0 { mv_srv_format(mv_desc.Format) } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
+        let aux_srv_res = if live { mv_res } else { &pass0_cache };
+        let aux_srv_fmt = if live { mv_srv_format(mv_desc.Format) } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
         let aux_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: aux_srv_fmt,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -3513,23 +3588,31 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             mv_scale_x,
             mv_scale_y,
             depth_inverted: u32::from(depth_inverted),
-            _pad0: 0,
-            _pad1: 0,
+            alternating: u32::from(afw),
+            history_valid: u32::from(history_valid),
             _pad2: 0,
+            history_offset,
         };
 
         unsafe {
             device.CreateShaderResourceView(depth_res, Some(&depth_srv), cpu_at(0));
             device.CreateShaderResourceView(aux_srv_res, Some(&aux_srv), cpu_at(1));
-            device.CreateUnorderedAccessView(&dst_mv, None, Some(&mv_uav), cpu_at(2));
-            // On Pass 1 (`eye == 1`), `pass0_cache` is bound as SRV (t1), so bind `dst_mv` as dummy u1 (unused by CS_FixRight).
-            if eye == 0 {
-                device.CreateUnorderedAccessView(&pass0_cache, None, Some(&cache_uav), cpu_at(3));
+            if let Some(prev) = previous.as_ref().filter(|_| history_valid) {
+                let mut desc = aux_srv;
+                desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                device.CreateShaderResourceView(prev, Some(&desc), cpu_at(2));
             } else {
-                device.CreateUnorderedAccessView(&dst_mv, None, Some(&mv_uav), cpu_at(3));
+                device.CreateShaderResourceView(aux_srv_res, Some(&aux_srv), cpu_at(2));
+            }
+            device.CreateUnorderedAccessView(&dst_mv, None, Some(&mv_uav), cpu_at(3));
+            // On Pass 1 (`!live`), `pass0_cache` is bound as SRV (t1), so bind `dst_mv` as dummy u1 (unused by CS_FixRight).
+            if live {
+                device.CreateUnorderedAccessView(&pass0_cache, None, Some(&cache_uav), cpu_at(4));
+            } else {
+                device.CreateUnorderedAccessView(&dst_mv, None, Some(&mv_uav), cpu_at(4));
             }
 
-            if eye == 0 {
+            if live {
                 let mut pre = [
                     transition(&dst_mv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     transition(&pass0_cache, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -3546,12 +3629,12 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
 
             list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
             list.SetComputeRootSignature(&pass.root);
-            list.SetPipelineState(if eye == 0 { &pass.pso_left } else { &pass.pso_right });
-            list.SetComputeRoot32BitConstants(0, 40, (&pc as *const Constants).cast(), 0);
+            list.SetPipelineState(if live { &pass.pso_left } else { &pass.pso_right });
+            list.SetComputeRoot32BitConstants(0, 42, (&pc as *const Constants).cast(), 0);
             list.SetComputeRootDescriptorTable(1, gpu_base);
             list.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
 
-            if eye == 0 {
+            if live {
                 let mut post = [
                     transition(&dst_mv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     transition(&pass0_cache, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),

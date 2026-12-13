@@ -69,6 +69,14 @@ if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     exit /b 1
 )
 
+:: Offer the separate, hash-checked PureDark component on first launch only.
+if not exist "%SAVED_LOCAL%" if not exist "%LARP_DIR%\PDAFWPlugin.dll" if exist "%LARP_DIR%\Install-PureDark-AFW.cmd" (
+    echo Default rendering uses PureDark AFW + NVIDIA DLSS Frame Generation.
+    echo Without the plugin, native AFW runs without frame generation.
+    choice /C YN /M "Download and verify the PureDark plugin from GitHub now"
+    if not errorlevel 2 if errorlevel 1 call "%LARP_DIR%\Install-PureDark-AFW.cmd" --no-pause
+)
+
 :: Remember the dump folder locally AND in %LOCALAPPDATA%\larp\game_path.txt (persists across updates!)
 (echo(%GAME_DIR%)>"%SAVED_LOCAL%" 2>nul
 if not exist "%LOCALAPPDATA%\larp" mkdir "%LOCALAPPDATA%\larp" >nul 2>&1

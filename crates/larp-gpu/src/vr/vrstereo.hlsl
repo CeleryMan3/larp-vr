@@ -66,7 +66,7 @@ cbuffer PC : register(b0)
     float reticle_ty;  // 51: VR motion-aim reticle vertical tangent (+up)
     float clamp_tw;    // 52: horizontal half-FOV clamp tangent (<= tw)
     float clamp_th;    // 53: vertical half-FOV clamp tangent (<= th)
-    float ui_scale;    // 54: HUD/UI scale toward FOV center (0.45..1.0; <1 pulls HUD into VR sweet spot)
+    float ui_scale;    // 54: HUD/UI scale toward FOV center (0.30..1.0; <1 pulls HUD into VR sweet spot)
     float aim_shift;   // 55: aiming eye split (+0.5 right eye on the game camera, -0.5 left, 0 symmetric)
     uint hand_r0;      // 56: right hand centre x | y (packed halves, head frame metres)
     uint hand_r1;      // 57: right hand centre z | pointer tip x
@@ -74,6 +74,7 @@ cbuffer PC : register(b0)
     uint hand_l0;      // 59: left hand centre x | y
     uint hand_l1;      // 60: left hand centre z | 0
     float eye_half;    // 61: half the eye separation (metres)
+    float afw_baseline; // 62: signed eye separation in game units
 };
 
 static const uint F_HDR            = 1u << 0;
@@ -101,6 +102,10 @@ float2 unpack_h2(uint v)
     return float2(f16tof32(v & 0xffffu), f16tof32(v >> 16));
 }
 
+static const uint F_AFW = 1u << 12;
+Texture2D<float4> motion_tex : register(t5);
+Texture2D<float> old_dep : register(t6);
+
 Texture2D<float4> src      : register(t0);
 Texture2D<float>  dep      : register(t1);
 Texture2D<float4> ui_tex   : register(t2);
@@ -127,6 +132,49 @@ float2 baseline_vec()
 int2 texel_at(float2 q)
 {
     return clamp(int2(q / float2(sx, sy)), int2(0, 0), int2((int)rw - 1, (int)rh - 1));
+}
+
+float afw_z(float d)
+{
+    float standard = near_z * far_z / max(far_z - d * (far_z - near_z), 1e-6);
+    return (flags & F_DEPTH_INVERTED) != 0u ? near_z / max(d, 1e-6) : standard;
+}
+
+// Invert the fresh-to-other-eye disparity, then follow the game's backward
+// flow into the actual previous eye. Flow already includes the eye offset
+// and camera rotation. Never apply the stale quaternion a second time.
+void afw_gather(int e, inout float2 q, inout int source_eye)
+{
+    float2 size = float2(src_w, src_h);
+    float baseline_px = (e == 0 ? -1.0 : 1.0) * afw_baseline * size.x / (2.0 * tw);
+    float2 fresh = q;
+    [unroll]
+    for (int i = 0; i < 2; ++i)
+    {
+        float z = afw_z(dep.Load(int3(texel_at(fresh), 0)));
+        fresh.x = q.x + clamp(baseline_px / z, -0.15 * size.x, 0.15 * size.x);
+    }
+    int2 p = texel_at(fresh);
+    float z = afw_z(dep.Load(int3(p, 0)));
+    // No fresh correspondence at a stereo occlusion or outside the frustum.
+    if (any(fresh < 0) || any(fresh >= size) || abs(fresh.x - q.x - baseline_px / z) > 2.0)
+        return;
+
+    // AER uses the two Depth 3D-only offsets for the full-precision XY motion scale.
+    float2 flow = motion_tex.Load(int3(p, 0)).xy * float2(conv_px, aim_shift) * float2(sx, sy);
+    float2 prev = fresh + flow;
+    if (all(isfinite(flow)) && all(abs(flow) < size * 0.25) && all(prev >= 0) && all(prev < size))
+    {
+        float old_z = afw_z(old_dep.Load(int3(texel_at(prev), 0)));
+        if (abs(old_z - z) < max(0.05, 0.12 * z) && dot(flow, flow) > 0.0001)
+        {
+            q = prev;
+            return;
+        }
+    }
+    // A newly visible surface has no usable history. Sample current color.
+    source_eye = 1 - e;
+    q = fresh;
 }
 
 // Reversed-Z (the title default): z = near / d, so k / z = k * d / near.
@@ -387,6 +435,38 @@ float3 q_rotate(float4 q, float3 v)
 // ---------------------------------------------------------------------------
 // Phase 1: Stereo warp per eye pixel into `eye_l` / `eye_r`.
 // ---------------------------------------------------------------------------
+float2 translated_sample(int e, float2 q0, float2 q)
+{
+    // AFW already aligns the pair. Translating it again with just the fresh
+    // eye's depth duplicates silhouettes and shifts repeated frames as they age.
+    // Keep rotational OpenXR timewarp and the legacy non-AFW stereo path.
+    if ((flags & (F_AER | F_AFW)) == F_AER)
+    {
+        float3 asw_d = (e == 0) ? float3(asw_lx, asw_ly, asw_lz) : float3(asw_rx, asw_ry, asw_rz);
+        if ((abs(asw_d.x) + abs(asw_d.y) + abs(asw_d.z)) > 1e-4)
+        {
+            float tx = ((q0.x / (float)src_w) - 0.5) * (2.0 * tw);
+            float ty = (0.5 - (q0.y / (float)src_h)) * (2.0 * th);
+            int2 dtc = texel_at(q0);
+            float raw_d = dep.Load(int3(dtc, 0));
+            float z;
+            if ((flags & F_DEPTH_INVERTED) != 0u)
+                z = (raw_d > 1e-6) ? (near_z / raw_d) : 10000.0;
+            else
+                z = (raw_d < 0.999999) ? (near_z * far_z / max(far_z - raw_d * (far_z - near_z), 1e-5)) : 10000.0;
+            z = clamp(z, near_z, 10000.0);
+            float z_s = max(z + asw_d.z, near_z);
+            tx = (tx * z + asw_d.x) / z_s;
+            ty = (ty * z + asw_d.y) / z_s;
+            float2 q_asw = float2((0.5 + tx / (2.0 * tw)) * (float)src_w,
+                                  (0.5 - ty / (2.0 * th)) * (float)src_h);
+            float2 d_asw = clamp(q_asw - q0, float2(-96.0, -96.0), float2(96.0, 96.0));
+            q = q0 + d_asw;
+        }
+    }
+    return q;
+}
+
 [numthreads(8, 8, 1)]
 void CS_Warp(uint3 tid : SV_DispatchThreadID)
 {
@@ -409,7 +489,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         dot(float3(rot3, rot4, rot5), ray),
         dot(float3(rot6, rot7, rot8), ray)
     );
-    if ((flags & F_AER) != 0u && e == (int)asw_stale && asw_qr_w < 0.999999)
+    if ((flags & (F_AER | F_AFW)) == F_AER && e == (int)asw_stale && asw_qr_w < 0.999999)
     {
         wr = q_rotate(float4(asw_qr_x, asw_qr_y, asw_qr_z, asw_qr_w), wr);
     }
@@ -555,34 +635,11 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     }
 
     float2 q = q0 + (mm - ex) * dv;
-    // PureDark-style 72/90Hz translational ASW for True Stereo (AER):
-    // Extrapolate BOTH eyes forward by 3D depth-based camera velocity so walking/driving glides
-    // smoothly at full headset refresh rate even when the game runs at 30 FPS!
-    // (Rotational 3-axis TimeWarp for both eyes is already applied above via `rot` + `asw_qr`.)
-    if ((flags & F_AER) != 0u)
-    {
-        float3 asw_d = (e == 0) ? float3(asw_lx, asw_ly, asw_lz) : float3(asw_rx, asw_ry, asw_rz);
-        if ((abs(asw_d.x) + abs(asw_d.y) + abs(asw_d.z)) > 1e-4)
-        {
-            float tx = ((q0.x / (float)src_w) - 0.5) * (2.0 * tw);
-            float ty = (0.5 - (q0.y / (float)src_h)) * (2.0 * th);
-            int2 dtc = texel_at(q0);
-            float raw_d = dep.Load(int3(dtc, 0));
-            float z;
-            if ((flags & F_DEPTH_INVERTED) != 0u)
-                z = (raw_d > 1e-6) ? (near_z / raw_d) : 10000.0;
-            else
-                z = (raw_d < 0.999999) ? (near_z * far_z / max(far_z - raw_d * (far_z - near_z), 1e-5)) : 10000.0;
-            z = clamp(z, near_z, 10000.0);
-            float z_s = max(z + asw_d.z, near_z);
-            tx = (tx * z + asw_d.x) / z_s;
-            ty = (ty * z + asw_d.y) / z_s;
-            float2 q_asw = float2((0.5 + tx / (2.0 * tw)) * (float)src_w,
-                                  (0.5 - ty / (2.0 * th)) * (float)src_h);
-            float2 d_asw = clamp(q_asw - q0, float2(-96.0, -96.0), float2(96.0, 96.0));
-            q = q0 + d_asw;
-        }
-    }
+    q = translated_sample(e, q0, q);
+    int source_eye = e;
+    if ((flags & F_AFW) != 0u && e == (int)asw_stale)
+        afw_gather(e, q, source_eye);
+
     if (q.x < 0.0 || q.x >= (float)src_w || q.y < 0.0 || q.y >= (float)src_h)
     {
         write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
@@ -670,7 +727,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     }
     else
     {
-        c = frame_fine_eye(e, q, spp);
+        c = frame_fine_eye(source_eye, q, spp);
         if (sharp > 0.0)
         {
             // Edge-aware FidelityFX CAS sharpening (full strength in True Stereo AER / flat mode).
@@ -688,10 +745,10 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
             if (edge_sharp > 0.01)
             {
                 float2 st = max(float2(1.0, 1.0), spp);
-                float3 nn = frame_at_eye(e, q - float2(0.0, st.y)).rgb;
-                float3 so = frame_at_eye(e, q + float2(0.0, st.y)).rgb;
-                float3 we = frame_at_eye(e, q - float2(st.x, 0.0)).rgb;
-                float3 ea = frame_at_eye(e, q + float2(st.x, 0.0)).rgb;
+                float3 nn = frame_at_eye(source_eye, q - float2(0.0, st.y)).rgb;
+                float3 so = frame_at_eye(source_eye, q + float2(0.0, st.y)).rgb;
+                float3 we = frame_at_eye(source_eye, q - float2(st.x, 0.0)).rgb;
+                float3 ea = frame_at_eye(source_eye, q + float2(st.x, 0.0)).rgb;
                 float3 mn = min(c.rgb, min(min(nn, so), min(we, ea)));
                 float3 mx = max(c.rgb, max(max(nn, so), max(we, ea)));
                 float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-5)));

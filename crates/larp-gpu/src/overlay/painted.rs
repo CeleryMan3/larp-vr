@@ -100,8 +100,9 @@ impl Recorder {
         // Rates over the last paint's while.
         let (presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
-        let title = f64::from(frames) / secs;
-        let screen = (presents - presents0) as f64 / secs;
+        let eye_div = f64::from(super::perf::presents_per_frame());
+        let title = f64::from(frames) / secs / eye_div;
+        let screen = (presents - presents0) as f64 / secs / eye_div;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let (times, _, amd, streamline) = super::perf::generation();
@@ -109,10 +110,12 @@ impl Recorder {
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
+            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms) / eye_div),
             generation: (times, amd),
             // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
+            screen_fps: if let Some(rate) = crate::vr::cadence::shown_fps() {
+                rate
+            } else if times > 1 && streamline {
                 title * f64::from(times)
             } else if times > 1 {
                 screen
@@ -235,6 +238,63 @@ mod tests {
             last_frame: None,
             to_paint,
         }
+    }
+
+    #[test]
+    fn stereo_rates_in_overlay() {
+        // Stereo mode and rate are process-wide. Isolate this test from the other panels.
+        const CHILD: &str = "LARP_TEST_AFW_RATE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("LARP_VR", "1")
+                .env("LARP_VR_FAKE_HEAD", "1")
+                .env_remove("LARP_VR_STEREO")
+                .env_remove("LARP_VR_CONVERGED")
+                .env("LOCALAPPDATA", std::env::temp_dir().join(format!("larp-fps-{}", std::process::id())))
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{:?}", output);
+            return;
+        }
+        assert!(crate::vr::active());
+        assert!(crate::vr::afw_fg_selected(), "new profiles default to AER + AFW + DLSS FG");
+        assert!(crate::vr::stereo_aer());
+        assert!(!crate::vr::ofxr_allow_dlssfg(), "do not also run the pre-AFW generator");
+        crate::vr::set_display_mode(0);
+        for mode in 0..=5 {
+            crate::vr::set_stereo_mode(mode);
+            let mut recorder = recorder_with(100);
+            recorder.counts = (0, 0.0, 72);
+            let sample = recorder.snapshot(1000.0, 72);
+            let expected = if mode == 3 { 36.0 } else { 72.0 };
+            assert_eq!(sample.fps, expected);
+            assert_eq!(sample.screen_fps, expected);
+            assert_eq!(sample.frame_ms, 1000.0 / expected);
+            assert_eq!(sample.low1_fps, if mode == 3 { 50.0 } else { 100.0 });
+        }
+        crate::vr::set_stereo_mode(3);
+        crate::dlssfg::simulate_dlss_2x(true);
+        let mut synced = recorder_with(100);
+        synced.counts = (0, 0.0, 72);
+        let pair = synced.snapshot(1000.0, 144);
+        assert_eq!((pair.fps, pair.screen_fps), (36.0, 72.0));
+        super::super::perf::test_pair_header();
+        crate::dlssfg::simulate_dlss_2x(false);
+        crate::vr::set_display_mode(2);
+        assert_eq!(super::super::perf::presents_per_frame(), 1.0);
+        crate::vr::set_display_mode(0);
+        crate::vr::set_stereo_mode(5);
+        crate::vr::cadence::simulate_72hz();
+        let mut r = recorder_with(36);
+        r.counts = (0, 0.0, 36);
+        let s = r.snapshot(1000.0, 36);
+        assert_eq!(s.fps, 36.0);
+        assert_eq!(s.screen_fps, 72.0);
+        assert_eq!(s.generation, (2, false));
+        crate::vr::set_stereo_mode(2);
+        assert_eq!(r.snapshot(2000.0, 72).generation.0, 0);
     }
 
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.

@@ -134,10 +134,23 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
+/// The synced game tick spans two eye presents. AFW produces a complete
+/// pair per present, and the desktop and non-stereo screens need no scaling.
+pub(super) fn presents_per_frame() -> f32 {
+    if crate::vr::active() && crate::vr::stereo_synced() && crate::vr::head_tracking_live() {
+        2.0
+    } else {
+        1.0
+    }
+}
+
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    if crate::vr::cadence::shown_fps().is_some() {
+        return (2, "DLSS", false, false);
+    }
     if crate::streamline::active() && !crate::vr::active() {
         let n = crate::dlssfg::generated_each() + 1;
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
@@ -366,6 +379,8 @@ fn cpu_percent() -> Option<CpuPercentages> {
 }
 
 pub(crate) use sampler::frame;
+#[cfg(test)]
+pub(super) use sampler::test_pair_header;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
@@ -657,11 +672,11 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            // The title's own frames in every mode (as the FPS lock counts them): in True Stereo
-            // each one is one eye, so a stereo pair is two of them.
-            let eye_div = 1.0f32;
+            let eye_div = super::presents_per_frame();
             let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
+            let shown = if let Some(rate) = crate::vr::cadence::shown_fps() {
+                Some(rate)
+            } else if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each) / f64::from(eye_div))
             } else {
@@ -700,7 +715,7 @@ mod sampler {
             let mut sorted: Vec<f32> = self.times.iter().copied().collect();
             sorted.sort_by(f32::total_cmp);
             let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
-            let top = longest.max(1000.0 / 30.0);
+            let top = longest.max(1000.0 / (30.0 * eye_div));
             let bars = self
                 .times
                 .iter()
@@ -774,6 +789,24 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pair_header() {
+        // Called from the isolated stereo overlay test with fake head tracking.
+        let now = Instant::now();
+        let sample = Sampler {
+            session: 0, last: now, times: VecDeque::new(),
+            minute: VecDeque::from(vec![1000.0 / 72.0; 144]), minute_ms: 2000.0,
+            refreshed: None,
+            presents: VecDeque::from([(now, 0), (now + Duration::from_secs(1), 144)]),
+            columns: COLUMNS,
+        };
+        let panel = sample.panel();
+        let head = &panel.rows[0].spans;
+        assert_eq!(head[0].text, "36");
+        assert_eq!(head[1].text, "(72)");
+        assert_eq!(head.last().unwrap().text, "27.8 ms");
     }
 
     /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).

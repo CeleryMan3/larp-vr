@@ -97,6 +97,8 @@ use crate::object::This;
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
 
+pub(crate) mod afw;
+
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -284,6 +286,9 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if crate::vr::active() && crate::vr::afw_fg_selected() {
+        return afw::status().into();
+    }
     if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() && ASKED.load(Relaxed) != 0 {
         return "off (disabled by VR Frame Gen / OFXR mode)".into();
     }
@@ -378,6 +383,13 @@ pub(crate) fn dlss_wanted() -> bool {
 /// side exactly while they are not 0.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+
+/// Used only by the isolated F9 overlay test process.
+#[cfg(test)]
+pub(crate) fn simulate_dlss_2x(enabled: bool) {
+    GENERATED_EACH.store(u32::from(enabled), Relaxed);
+    RUNNING.store(if enabled { Generator::Dlss.index() as u32 + 1 } else { 0 }, Relaxed);
+}
 
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
@@ -703,7 +715,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let vr_needs_depth = vr_active && crate::vr::needs_depth_copy();
     if vr_needs_depth {
         crate::list::uses(list, d.depth, COPY_SOURCE);
-        if let Some(vr_depth) = crate::host::host().and_then(|host| crate::vr::record_depth_copy(&host.device, &list.list, depth)) {
+        if let Some(vr_depth) = crate::host::host().and_then(|host| crate::vr::record_vr_copy(&host.device, &list.list, depth, false)) {
             list.hold(Box::new(vr_depth.clone()));
             let cam = current_camera();
             let near = d.planes[0].min(d.planes[1]);
@@ -713,7 +725,24 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
                 let p = fwd_up.clamp(-1.0, 1.0).asin();
                 p.is_finite().then_some(p)
             });
+            // Raw AER vectors map current pixels to the previous (opposite) eye.
+            let motion = if crate::vr::afw_enabled() && !d.reset && !d.vectors_at_output
+                && d.vectors_scale.iter().all(|s| s.is_finite())
+                && crate::vr::valid_afw_vectors(vectors, d.render)
+            {
+                crate::list::uses(list, d.vectors, COPY_SOURCE);
+                crate::host::host().and_then(|h| crate::vr::record_vr_copy(&h.device, &list.list, vectors, true))
+            } else {
+                None
+            };
+            if let Some(mv) = &motion {
+                list.hold(Box::new(mv.clone()));
+            }
             crate::vr::update_depth(crate::vr::DepthSnapshot {
+                motion,
+                jitter: d.jitter.map(|j| if j.is_finite() { j.clamp(-1.0, 1.0) } else { 0.0 }),
+                vectors_jittered: d.vectors_jittered,
+                motion_scale: d.vectors_scale.map(|s| if s == 0.0 { 1.0 } else { s }),
                 depth: Some(vr_depth),
                 render: d.render,
                 near,
@@ -1499,6 +1528,7 @@ fn evaluate_ngx_dlss(
     count: u32,
     index: u32,
     reset: bool,
+    post_afw: bool,
 ) -> Result<(), String> {
     let Some(ngx) = crate::dlss::ngx() else {
         return Err("NGX not ready".to_owned());
@@ -1522,7 +1552,9 @@ fn evaluate_ngx_dlss(
     // When `stereo_mvec` provides exact per-eye reprojected motion vectors in Synced Sequential Stereo
     // and OFXR is on `Auto` (`0`), feed them directly to DLSS-G instead of zeroing MVs to Optical-Flow-only,
     // eliminating Optical Flow foreground edge halos on generated frames!
-    let vr_ofa = if inputs.per_eye_vectors && crate::vr::ofxr_mode() == 0 {
+    let vr_ofa = if post_afw {
+        true // AFW vectors cross eyes. Use only same-eye optical flow for interpolation.
+    } else if inputs.per_eye_vectors && crate::vr::ofxr_mode() == 0 {
         false
     } else {
         crate::vr::ofxr_use_optical_flow()
@@ -1980,6 +2012,7 @@ pub(crate) fn present(
                             each,
                             k,
                             reset,
+                            false,
                         ) {
                             failure = Some(err);
                             break;
