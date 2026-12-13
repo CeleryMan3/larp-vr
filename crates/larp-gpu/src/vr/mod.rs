@@ -108,7 +108,7 @@ static SIX_DOF: AtomicBool = AtomicBool::new(true);       // true = in-engine 6D
 static MOTION_CONTROLS: AtomicBool = AtomicBool::new(true); // true = gun aim + fist punch motion controls
 static CONTENT_FILTER: AtomicBool = AtomicBool::new(false); // true = real-time profanity audio filter
 static NO_NUDITY: AtomicBool = AtomicBool::new(false);      // true = in-engine CERO/JP+SA modesty filter
-static HUD_SCALE_X100: AtomicU32 = AtomicU32::new(50);      // 0.50x HUD scale pulls UI elements toward FOV center
+static HUD_SCALE_X100: AtomicU32 = AtomicU32::new(40);      // 0.40x HUD scale pulls UI elements toward FOV center
 static THROTTLE_DESKTOP_MIRROR: AtomicBool = AtomicBool::new(true); // throttle desktop mirror to 2Hz in VR to save GPU copy + DWM
 static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 /// CheekyFoveated DLSS center subrect percentage (`100` = Off / Full, `75` = Quality, `65` = Balanced, `55` = Perf, `45` = Aggressive, `35` = Ultra, `25` = Extreme).
@@ -356,7 +356,7 @@ static HAND_MARKERS: AtomicBool = AtomicBool::new(false);
 /// Height (degrees) of the floating screen for the title's menus and cutscenes (F10 -> VR ->
 /// Menu & Cutscene Screen). Fixed, so entering a menu never shows the screen at the 95 deg
 /// gameplay FOV first. `0` = follow the title's FOV (`0.70 * tan(fov / 2)`, the old behaviour).
-static MENU_SCREEN_DEG: AtomicU32 = AtomicU32::new(40);
+static MENU_SCREEN_DEG: AtomicU32 = AtomicU32::new(55);
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)

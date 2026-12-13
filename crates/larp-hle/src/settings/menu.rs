@@ -263,7 +263,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             .iter()
             .map(|&d| match d {
                 0 => "Follow Game FOV (old)".to_string(),
-                40 => "40 deg (Default)".to_string(),
+                55 => "55 deg (Default)".to_string(),
                 d => format!("{d} deg"),
             })
             .collect(),
@@ -313,7 +313,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::TimeOfDay => (vr::time_of_day_mode() as usize).min(4),
         VrRow::PerfOverlay => larp_gpu::overlay::perf::size() as usize,
         VrRow::Fov => nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()),
-        VrRow::MenuScreen => VR_MENU_SCREEN_STEPS.iter().position(|&d| d == vr::menu_screen_deg()).unwrap_or(2),
+        VrRow::MenuScreen => VR_MENU_SCREEN_STEPS.iter().position(|&d| d == vr::menu_screen_deg()).unwrap_or(5),
         VrRow::MotionControls => usize::from(vr::motion_controls()),
         VrRow::AimEye => (vr::aim_eye() as usize).min(2),
         VrRow::HandMarkers => usize::from(vr::hand_markers()),
