@@ -72,6 +72,12 @@ enum VrRow {
     Resolution,
     StereoMode,
     OfxrMode,
+    AdaptiveLod,
+    PacingTrace,
+    HudFollow,
+    HybridFill,
+    TrackedHands,
+    WristPitch,
     FgHalfLock,
     FoveatedDlss,
     DlssNr,
@@ -111,6 +117,8 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::PerfOverlay,
     VrRow::Fov,
     VrRow::MenuScreen,
+    VrRow::TrackedHands,
+    VrRow::WristPitch,
     VrRow::MotionControls,
     VrRow::AimEye,
     VrRow::HandMarkers,
@@ -126,6 +134,10 @@ const VR_ROWS: &[VrRow] = &[
 const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::ConsoleProfile,
     VrRow::FgHalfLock,
+    VrRow::AdaptiveLod,
+    VrRow::PacingTrace,
+    VrRow::HudFollow,
+    VrRow::HybridFill,
     VrRow::RtHistoryFix,
     VrRow::RtReflHistory,
     VrRow::EdgeFade,
@@ -216,6 +228,16 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "Depth ASW (No DLSS-FG)".into(),
             "ATW Only (No FG / ASW)".into(),
         ],
+        VrRow::AdaptiveLod => vec!["Off".into(), "Grass and clutter".into(), "Grass, clutter + distance".into()],
+        VrRow::PacingTrace => vec!["Off".into(), "On".into()],
+        VrRow::HudFollow => vec!["Head (default)".into(), "Lazy".into(), "Room".into()],
+        VrRow::HybridFill => vec!["Off".into(), "On".into()],
+        VrRow::WristPitch => (-18..=18).map(|i| match i {
+            0 => "Auto (0 deg)".into(), _ => format!("{:+} deg", i*5)
+        }).collect(),
+        VrRow::TrackedHands => vec!["Off".into(), if larp_gpu::vr::tracked_hands()!=0 && !crate::firstperson::on() {
+            "Paused (third person)".into()
+        } else { "On (first person)".into() }],
         VrRow::FgHalfLock => {
             // Live from the headset: Quest 3 runs 72/80/90/96/100/120/144 Hz.
             let at = |div: f32| match larp_gpu::vr::display_hz() {
@@ -311,6 +333,12 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         }),
         VrRow::StereoMode => (vr::stereo_mode() as usize).min(5),
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
+        VrRow::AdaptiveLod => vr::adaptive_lod() as usize,
+        VrRow::PacingTrace => vr::pacing_trace() as usize,
+        VrRow::HudFollow => vr::hud_follow() as usize,
+        VrRow::HybridFill => vr::hybrid_fill() as usize,
+        VrRow::WristPitch => ((vr::wrist_pitch_deg()+90)/5) as usize,
+        VrRow::TrackedHands => vr::tracked_hands() as usize,
         VrRow::FgHalfLock => (vr::fps_lock_mode() as usize).min(2),
         VrRow::FoveatedDlss => nearest_u32(VR_FOV_DLSS_STEPS, vr::foveated_dlss_pct()),
         VrRow::DlssNr => (vr::dlss_nr_mode() as usize).min(3),
@@ -343,7 +371,11 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
 fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
     use larp_gpu::vr;
     match r {
-        VrRow::FirstPerson => crate::firstperson::set(idx != 0),
+        VrRow::FirstPerson => {
+            if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) {
+                change(s,o,Some(usize::from(idx!=0)));
+            }
+        }
         VrRow::DisplayMode => vr::set_display_mode(idx as u32),
         VrRow::ConsoleProfile => {
             vr::set_console_profile(idx as u32);
@@ -374,6 +406,23 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                     }
                 }
             }
+        }
+        VrRow::AdaptiveLod => vr::set_adaptive_lod(idx as u32),
+        VrRow::PacingTrace => vr::set_pacing_trace(idx as u32),
+        VrRow::HudFollow => vr::set_hud_follow(idx as u32),
+        VrRow::HybridFill => vr::set_hybrid_fill(idx as u32),
+        VrRow::WristPitch => vr::set_wrist_pitch_deg(idx.min(36) as i32*5-90),
+        VrRow::TrackedHands => {
+            if idx != 0 {
+                if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) {
+                    change(s,o,Some(1));
+                }
+                if !crate::firstperson::on() {
+                    s.menu.note = Some("First Person is required. Check the camera setting.".into());
+                    return;
+                }
+            }
+            vr::set_tracked_hands(idx as u32);
         }
         VrRow::FgHalfLock => vr::set_fps_lock_mode(idx as u32),
         VrRow::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOV_DLSS_STEPS[idx.min(VR_FOV_DLSS_STEPS.len() - 1)]),
@@ -459,6 +508,12 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
         VrRow::StereoMode => ("Stereo Projection", "AER uses PureDark AFW. The experimental DLSS FG option interpolates each eye after AFW at 2x. Falls back to AFW if unavailable."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Select frame generation or reprojection for Depth 3D, Synced Stereo and Mono."),
+        VrRow::AdaptiveLod => ("Adaptive LOD", "Adjust grass and small objects to sustain the real frame rate. Uses the headset refresh and FPS divider. Manual graphics overrides win."),
+        VrRow::PacingTrace => ("Pacing diagnostics", "Log OpenXR timing gaps and VR CPU work every five seconds."),
+        VrRow::HudFollow => ("HUD follow", "Move the separate gameplay UI as you turn. Lazy follows large turns smoothly. Room uses the recentered direction."),
+        VrRow::HybridFill => ("Hybrid edge fill (experimental)", "Native AFW fallback only. Look for background at stereo edges using both eyes. PureDark output is unchanged."),
+        VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
+        VrRow::TrackedHands => ("6DoF Motion Controls", "Enables First Person and tracks both arms on foot. Third Person pauses tracking. Controller aiming is separate."),
         VrRow::FgHalfLock => ("FPS Lock (Refresh Divider)", "Caps the game's real FPS to the headset's live refresh divided by 2 or 3, read from OpenXR at any rate (72/80/90/96/100/120/144 Hz). 1/2 suits 2x frame generation or ASW; 1/3 suits 3x frame generation (e.g. OFXR Bridge). The game's own Frame-rate cap (60) still applies above it."),
         VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the eye-tracked/center fovea subrect for large GPU savings."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
@@ -472,7 +527,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::Fov => ("FOV", "Controls VR camera FOV (horizontal FOV auto-matches 1:1; 95 deg fills headset, lower = sharper)."),
         VrRow::AimEye => ("Aiming Eye", "Depth 3D, first person: while you hold LT to aim, this eye sees the game's own camera so iron sights and red dots line up with the target (like aiming with your dominant eye)."),
         VrRow::HandMarkers => ("VR Hand Markers", "Shows a small sphere at each tracked controller and a short pointer on the right hand, so you can see where your hands are."),
-        VrRow::MotionControls => ("Motion Controls (Gun Aim)", "Hold LT and point your right VR controller to aim: about 0.1 s after LT the gun turns to where the controller points and keeps following it."),
+        VrRow::MotionControls => ("Controller Aim (LT)", "Hold LT and point your right VR controller to aim: about 0.1 s after LT the gun turns to where the controller points and keeps following it."),
         VrRow::DpadMod => ("D-Pad Modifier", "Choose whether resting on the Right Thumbrest, A+B Touch, or Both activates Left Stick D-Pad + Menu/Recenter."),
         VrRow::Recenter => ("Recenter VR View", "Resets forward orientation (also D-Pad Modifier + Y or LB+RB+Y)."),
         VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
@@ -1615,6 +1670,36 @@ mod tests {
         assert!(rows.iter().any(|r| matches!(r, VrRow::AimEye)));
         assert!(rows.iter().any(|r| matches!(r, VrRow::HandMarkers)));
         assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
+        assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r,VrRow::TrackedHands)));
+        for (i,deg) in [(0,-90),(16,-10),(36,90),(18,0)] {
+            vr_apply(s,VrRow::WristPitch,i);
+            assert_eq!(vr::wrist_pitch_deg(),deg);
+            assert_eq!(vr_current_idx(s,VrRow::WristPitch),i);
+            assert!(std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap().contains(&format!("wrist_pitch_deg = {deg}\n")));
+        }
+        vr_apply(s,VrRow::FirstPerson,0);
+        assert!(!crate::firstperson::on());
+        vr_apply(s,VrRow::TrackedHands,1);
+        assert!(crate::firstperson::on());
+        assert!(std::fs::read_to_string(root.join("settings.ini")).unwrap().contains("first_person = on"));
+        vr_apply(s,VrRow::TrackedHands,0);
+        for (row,key,max) in [
+            (VrRow::AdaptiveLod,"adaptive_lod",2),
+            (VrRow::HudFollow,"hud_follow",2),
+            (VrRow::PacingTrace,"pacing_trace",1),
+            (VrRow::HybridFill,"hybrid_fill",1),
+            (VrRow::TrackedHands,"skeletal_ik",1),
+        ] {
+            assert_eq!(vr_current_idx(s,row),0);
+            assert_eq!(vr_choices(s,row).len(),max+1);
+            for i in (0..=max).rev() {
+                vr_apply(s,row,i);
+                assert_eq!(vr_current_idx(s,row),i);
+                let saved=std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap();
+                assert!(saved.contains(&format!("{key} = {i}\n")));
+                assert_eq!(vr::stereo_mode(),2);
+            }
+        }
         vr_apply(s, VrRow::HandMarkers, 1);
         vr_apply(s, VrRow::MenuScreen, 0);
         vr_apply(s, VrRow::HudScale, 0);
@@ -1632,6 +1717,16 @@ mod tests {
         assert_eq!(vr_choices(s, VrRow::StereoMode)[5], "AER + PureDark AFW + DLSS FG");
         vr_apply(s, VrRow::StereoMode, 5);
         assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
+        let extras = [VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
+            VrRow::HybridFill, VrRow::TrackedHands];
+        for idx in [1, 0] {
+            for option in extras {
+                vr_apply(s, option, idx);
+                assert!(vr::afw_fg_selected() && vr::stereo_aer());
+                assert_eq!(vr::fps_lock_mode(), 2);
+                assert!(!vr::ofxr_allow_dlssfg());
+            }
+        }
         assert!(!vr::ofxr_allow_dlssfg()); // Never run pre-reconstruction FG.
         assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
         assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfxrMode)));

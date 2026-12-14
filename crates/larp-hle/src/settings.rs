@@ -791,6 +791,18 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+static APPLIED_DETAIL: AtomicU8 = AtomicU8::new(0);
+
+fn detail_value(key:&str, value:f64, tier:u8)->f64 {
+    let step = f64::from(tier.min(6));
+    match key {
+        "grass_lod" if tier>0 && value>0.10 => (value*(1.0-step*0.10)).max(0.10),
+        "small_cull_threshold" if tier>0 && value<4.0 => (value+step*0.35).min(4.0),
+        "lod_scale" if tier>6 && value>0.15 => (value * if tier==7 {0.8} else {0.6}).max(0.15),
+        _ => value,
+    }
+}
+
 fn is_draw_scale_controlled(key: &str) -> bool {
     matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
 }
@@ -807,7 +819,7 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
 ///
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
-unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>, tier:u8) {
     for o in opts {
         if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
             continue;
@@ -847,7 +859,7 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             },
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
-        unsafe { put(block, o.def.target, val) };
+        unsafe { put(block, o.def.target, detail_value(o.def.key,val,tier)) };
     }
 }
 
@@ -870,6 +882,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let tier = APPLIED_DETAIL.load(Ordering::Relaxed);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -880,7 +893,7 @@ pub unsafe fn applying(block: *mut u8) {
             None => {
                 if first
                     || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                    || !((draw_scale.is_some() || tier>0) && is_draw_scale_controlled(o.def.key))
                 {
                     o.title = Some(was);
                 }
@@ -907,10 +920,10 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
-    if let Some(scale) = draw_scale {
+    if draw_scale.is_some() || tier>0 {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
-        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
-        if first {
+        unsafe { apply_draw_scale(block, &s.opts, draw_scale, tier) };
+        if first && let Some(scale) = draw_scale {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
@@ -1121,7 +1134,9 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    let tier = larp_gpu::vr::adaptive_tier() as u8;
+    let detail_changed = tier != APPLIED_DETAIL.load(Ordering::Relaxed);
+    if !detail_changed && !QUEUED.load(Ordering::Acquire) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1177,10 +1192,14 @@ pub unsafe fn asking(manager: usize) {
             live_frame_rate = Some(None);
         }
     }
-    if recalc_draw_scale {
+    if detail_changed {
+        APPLIED_DETAIL.store(tier,Ordering::Relaxed);
+        given.push(format!("VR detail tier={tier}"));
+    }
+    if recalc_draw_scale || detail_changed {
         let scale = draw_scale_value(&s.opts);
         // SAFETY: our copy, BLOCK_SIZE bytes.
-        unsafe { apply_draw_scale(block, &s.opts, scale) };
+        unsafe { apply_draw_scale(block, &s.opts, scale, tier) };
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -1223,6 +1242,18 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_detail_is_bounded_and_reversible() {
+        for key in ["grass_lod","small_cull_threshold","lod_scale"] {
+            assert_eq!(detail_value(key,1.25,0),1.25);
+        }
+        assert_eq!(detail_value("lod_scale",1.25,6),1.25);
+        assert_eq!(detail_value("lod_scale",1.25,7),1.0);
+        assert_eq!(detail_value("lod_scale",1.25,8),0.75);
+        assert_eq!(detail_value("grass_lod",0.2,6),0.10);
+        assert_eq!(detail_value("small_cull_threshold",3.9,6),4.0);
+    }
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {

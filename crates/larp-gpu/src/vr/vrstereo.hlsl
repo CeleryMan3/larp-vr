@@ -102,6 +102,8 @@ float2 unpack_h2(uint v)
     return float2(f16tof32(v & 0xffffu), f16tof32(v >> 16));
 }
 
+static const uint F_HYBRID = 1u << 13;
+static const uint F_FOLLOW = 1u << 14;
 static const uint F_AFW = 1u << 12;
 Texture2D<float4> motion_tex : register(t5);
 Texture2D<float> old_dep : register(t6);
@@ -157,8 +159,27 @@ void afw_gather(int e, inout float2 q, inout int source_eye)
     int2 p = texel_at(fresh);
     float z = afw_z(dep.Load(int3(p, 0)));
     // No fresh correspondence at a stereo occlusion or outside the frustum.
-    if (any(fresh < 0) || any(fresh >= size) || abs(fresh.x - q.x - baseline_px / z) > 2.0)
+    if (any(fresh < 0) || any(fresh >= size)) return;
+    if (abs(fresh.x - q.x - baseline_px / z) > 2.0)
+    {
+        if ((flags & F_HYBRID) == 0u) return;
+        // A disparity discontinuity can make the inverse lookup jump between
+        // near and far surfaces. Keep the actual other eye where it has a
+        // matching background. Otherwise borrow the far side of this edge.
+        float oldZ=afw_z(old_dep.Load(int3(texel_at(q),0)));
+        float2 donor=fresh;
+        float farZ=z;
+        [unroll] for(int j=0;j<4;j++) {
+            float2 probe=clamp(lerp(q,fresh,float(j)/3.0),0,size-1);
+            float wz=afw_z(dep.Load(int3(texel_at(probe),0)));
+            if(wz>farZ) {farZ=wz; donor=probe;}
+        }
+        if(oldZ<0.88*farZ && abs(donor.x-q.x-baseline_px/farZ)<12.0) {
+            source_eye=1-e;
+            q=donor;
+        }
         return;
+    }
 
     // AER uses the two Depth 3D-only offsets for the full-precision XY motion scale.
     float2 flow = motion_tex.Load(int3(p, 0)).xy * float2(conv_px, aim_shift) * float2(sx, sy);
@@ -773,11 +794,15 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     if ((flags & F_HAS_UI) != 0u)
     {
         float2 raw_uv = f / float2((float)src_w, (float)src_h);
-        float s_ui = max(ui_scale, 0.25);
-        float2 ui_uv = (raw_uv - 0.5) / s_ui + 0.5;
+        float2 ui_uv = (flags & F_FOLLOW) != 0u ? raw_uv - unpack_h2(asuint(ui_scale))
+            : (raw_uv - 0.5) / max(ui_scale, 0.25) + 0.5;
         if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)
         {
             float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
+            // The native marker includes translucent outlines and moving ticks.
+            // Cut the central HUD patch only while drawing its replacement.
+            if ((flags & F_HIDE_UI_CENTER) != 0u && all(abs(ui_uv - 0.5) < float2(0.045, 0.08)))
+                h = 0.0;
             // Strip horizontal full-width black cinematic letterbox bars (both solid and fading
             // in/out) from the HUD plane at ANY `hud_scale` (0.50..1.00). Probe outer, mid-outer,
             // and inner-margin columns so bars shrunk by viewport HUD scaling are still caught
@@ -850,23 +875,16 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    // Holographic 3D VR motion-control aiming reticle (tracks right controller's true bullet ray
-    // in decoupled head-camera tangent space, converged comfortably at ~12 m in stereo depth).
+    // Stereo display marker, with a narrow dark outline.
     if ((flags & F_RETICLE) != 0u)
     {
         float eye_conv = (e == 0 ? 0.0026 : -0.0026);
         float2 dp = float2(t.x, -t.y) - float2(reticle_tx + eye_conv, reticle_ty);
         float r = length(dp);
-        float ax = abs(dp.x);
-        float ay = abs(dp.y);
-        // Center dot + crisp 4-tick crosshair ring with dark halo for readability on any background.
-        bool in_dot = r < 0.0032;
-        bool in_tick = (r >= 0.0075 && r <= 0.0175) && (ax < 0.0016 || ay < 0.0016);
-        bool in_outline = (r < 0.0052) || ((r >= 0.0062 && r <= 0.0190) && (ax < 0.0028 || ay < 0.0028));
-        if (in_dot || in_tick)
-            c.rgb = lerp(c.rgb, float3(0.25, 1.0, 0.45), 0.92);
-        else if (in_outline)
-            c.rgb *= 0.25;
+        if (r < 0.0036)
+            c.rgb = float3(1.0, 0.025, 0.025);
+        else if (r < 0.0050)
+            c.rgb *= 0.20;
     }
 
     if ((flags & F_OUT_LINEAR) != 0u)

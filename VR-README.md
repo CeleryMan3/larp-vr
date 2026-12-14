@@ -9,13 +9,13 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on 
 ## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.9.6-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
+2. Download and extract **`larp-vr-v0.9.7-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
    - On first launch, choose **Y** to download the separate PureDark plugin directly from GitHub. The installer verifies both SHA-256 checksums. You can also run **`Install-PureDark-AFW.cmd`** later. Without the plugin, native AFW runs without frame generation.
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or the game executable) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
 
-## PureDark AFW for LARP VR v0.9.6
+## PureDark AFW for LARP VR v0.9.7
 
 **AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. Use DLSS Super Resolution or DLAA with a DLSS Frame Generation capable NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.
 
@@ -79,6 +79,26 @@ For a GPU smoke test, build `scripts/pd_readback.cpp` using the instructions in 
 - Run **`Uninstall-VR.cmd`** to restore your backup at any time.
 
 ---
+
+### Optional VR controls
+
+Open **F10 → VR** for 6DoF Motion Controls and Wrist Pitch. The other options are under **VR Advanced**. These settings save to the current VR profile. HUD follow defaults to Head. Changing them leaves the stereo selection and FPS divider intact.
+
+| Option | How to use it |
+|---|---|
+| Adaptive LOD | Choose **Grass and clutter** to reduce grass distance and cull more small objects after two consecutive seconds below 96% of the native target. At 72 Hz with Auto and AFW + DLSS FG the target is 36 real FPS. Recovery takes five stable seconds per step. |
+| Adaptive LOD → Grass, clutter + distance | Allows two more steps after the six grass and clutter levels. Each takes four more low-rate seconds. Object distance can drop to 80% and then 60% of the selected scale, which can cause pop-in. Individual manual field overrides take precedence. Switching off restores baseline values. Adaptive LOD pauses outside tracked gameplay and is disabled in Synced Stereo. |
+| Pacing diagnostics | Every five seconds, check the timing line in `%LOCALAPPDATA%\larp\vr.log`. It records real eye copies per second (two per pair in Synced Stereo), estimated missing intervals in OpenXR predicted times, CPU worker times in microseconds including waits after frame acquisition, over-budget counts and detail tier. These are estimates of app timing. Physical scanout and GPU execution time are separate measurements. |
+| HUD follow | **Head** keeps the existing HUD. **Lazy** holds the interface during small turns and follows larger ones. **Room** anchors it to the recentered direction and can move it outside your view. Use F8 to recenter. Only the separately captured gameplay UI moves. Baked-in prompts and the F9 overlay can stay put. |
+| Hybrid edge fill | Experimental. On the native AFW fallback, compare old-eye depth to nearby current background samples at stereo edges. May produce seams. PureDark reconstruction bypasses this pass. |
+| 6DoF Motion Controls | Experimental skeletal IK. Enable **F10 → VR → 6DoF Motion Controls** to switch to first person and save that camera preference. Switching back to third person pauses arm tracking. **Controller Aim (LT)** is a separate option. Each wrist follows its OpenXR grip position and pointing orientation on foot. Turn off VR Hand Markers for a clear view. |
+| Wrist Pitch | Start at **Auto (0 deg)**. For controllers with a residual offset, negative values tilt both wrists downward and positive values tilt them upward in 5-degree steps. |
+
+With first-person 6DoF Controller Aim, the game camera follows the visible model's direction when its attachment is available. The red dot shows the game camera's direction in the VR view. It disappears when that sample is unavailable. It does not predict impacts. First-person attachments retain their wrist-relative transform during movement. If a newer controller or camera pose arrives before the model is drawn, the renderer updates its wrist position and rotation together. The HUD center remains hidden while a right-hand model is attached, which can also hide prompts.
+
+The skeletal option starts off. It replaces the earlier glove overlay. The old tracked_hands preference does not turn it on. The game animates the fingers. Separately rendered props attached to the player's hand bones inherit the solved wrist transform. The log line **skeletal IK prop follows** confirms that the renderer matched a hand attachment. The visual transform leaves gameplay and input mapping unchanged. The elbows bend down and outward. A separate first-person parent can match via a child attachment or a nearby hand socket confirmed across three distinct poses. The solver preserves arm lengths, limits shoulder movement to 12 cm and returns each untracked arm to normal animation. It does not change the existing button or aiming controls. Look for **skeletal IK palette callbacks ready** at startup and **skeletal IK active** in vr.log when a player pose has been applied. The startup message alone does not confirm tracking.
+
+These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/niansi12580/kestrel-next/tree/021b70bb2b77b07370dcdbe8bb6bfc3242b89d3b). The player palette layout, calling conventions and adapted quaternion helpers come from [Kestrel’s arm implementation](https://github.com/niansi12580/kestrel-next/blob/021b70bb2b77b07370dcdbe8bb6bfc3242b89d3b/crates/kn-hle/src/arms.rs) and [attachment layout](https://github.com/niansi12580/kestrel-next/blob/021b70bb2b77b07370dcdbe8bb6bfc3242b89d3b/crates/kn-hle/src/aimtarget.rs) under GPL-3.0-or-later. This build uses its own controller sampling, player filtering and two-bone solver.
 
 ## Key Features
 
@@ -147,7 +167,7 @@ cargo build --release -p larp
 
 To package the standalone zip:
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.6
+powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.7
 ```
 
 ---

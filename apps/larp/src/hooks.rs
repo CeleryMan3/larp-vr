@@ -3295,3 +3295,69 @@ mod backbuffer_budget_tests {
         }
     }
 }
+
+// Palette calling conventions from Kestrel Next 021b70b, apps/kestrel-next/src/hooks.rs.
+static ARM_BUILD: AtomicUsize = AtomicUsize::new(0);
+static ARM_BUILD_ALT: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn build_arms(s:usize,out:usize,flags:u32,remap:usize,count:u16,a:u8,b:u8)->usize {
+    // SAFETY: installed only for the verified title and the matching ABI.
+    let original:extern "system" fn(usize,usize,u32,usize,u16,u8,u8)->usize=
+        unsafe{std::mem::transmute(ARM_BUILD.load(Ordering::Acquire))};
+    let _pose=unsafe{larp_hle::arm_ik::before(s,out)};
+    original(s,out,flags,remap,count,a,b)
+}
+
+extern "system" fn build_arms_alt(out:usize,s:usize,remap:usize,count:u32,flag:u8)->usize {
+    // SAFETY: the alternate builder has the output first.
+    let original:extern "system" fn(usize,usize,usize,u32,u8)->usize=
+        unsafe{std::mem::transmute(ARM_BUILD_ALT.load(Ordering::Acquire))};
+    let _pose=unsafe{larp_hle::arm_ik::before(s,out)};
+    original(out,s,remap,count,flag)
+}
+
+static PROP_MATRIX:AtomicUsize=AtomicUsize::new(0);
+static PROP_LOOKUP:AtomicUsize=AtomicUsize::new(0);
+
+extern "system" fn render_attachment(entity:usize,out:*mut [[f32;4];4],flag:u8)->u8 {
+    // SAFETY: installed only for the matching title and verified entry points.
+    let original:extern "system" fn(usize,*mut [[f32;4];4],u8)->u8=
+        unsafe{std::mem::transmute(PROP_MATRIX.load(Ordering::Acquire))};
+    let result=original(entity,out,flag);
+    if result!=0 && larp_gpu::vr::tracked_hands()!=0 {
+        let lookup:extern "system" fn(u32)->usize =
+            unsafe{std::mem::transmute(PROP_LOOKUP.load(Ordering::Acquire))};
+        unsafe{larp_hle::arm_ik::attached(entity,out,lookup)};
+    }
+    result
+}
+
+pub fn arm_palettes(hash:&str,base:usize) {
+    if !larp_gpu::vr::active(){return;}
+    let Some(h)=larp_game::hooks::hooks(hash) else{return;};
+    for (f,(callback,original)) in h.arm_palettes.iter().zip([
+        (build_arms as *const () as usize,&ARM_BUILD),
+        (build_arms_alt as *const () as usize,&ARM_BUILD_ALT)]) {
+        // SAFETY: the loader checks each build-specific signature before installation.
+        if let Err(e)=unsafe{larp_loader::detour(base+f.rva,f.entry,f.rip_relative,callback,original)} {
+            larp_gpu::vr::log_msg(&format!("vr: skeletal IK unavailable: {e:?}"));
+            return;
+        }
+    }
+    // A partial installation only passes calls through.
+    larp_hle::arm_ik::enable_for_title(base);
+    larp_gpu::vr::log_msg("vr: skeletal IK palette callbacks ready");
+    let lookup=h.prop_lookup;
+    let addr=base+lookup.rva;
+    // The reference lookup is called directly, never patched.
+    if unsafe{std::slice::from_raw_parts(addr as *const u8,lookup.entry.len())}!=lookup.entry {
+        larp_gpu::vr::log_msg("vr: skipping held props, incompatible attachment table");
+        return;
+    }
+    PROP_LOOKUP.store(addr,Ordering::Release);
+    let f=h.prop_matrix;
+    match unsafe{larp_loader::detour(base+f.rva,f.entry,f.rip_relative,render_attachment as *const () as usize,&PROP_MATRIX)}{
+        Ok(_)=>larp_gpu::vr::log_msg("vr: skeletal IK prop callback ready"),
+        Err(e)=>larp_gpu::vr::log_msg(&format!("vr: prop callback unavailable: {e:?}")),
+    }
+}

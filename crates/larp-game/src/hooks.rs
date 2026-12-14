@@ -1250,6 +1250,11 @@ pub struct Hooks {
     /// Send the mixer's zero-output branch through the stream manager's lock release.
     pub audio_mix_unlock: Option<Load>,
     pub first_person: Option<FirstPerson>,
+    /// Player skinning palette builders, as identified by Kestrel Next v0.20.1.
+    pub arm_palettes: [Function; 2],
+    /// Kestrel Next rendering callbacks for attached entity transforms.
+    pub prop_matrix: Function,
+    pub prop_lookup: Function,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (~330 deg/s)
@@ -1995,6 +2000,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         old: &[0x0F, 0x84, 0xAE, 0x05, 0, 0],
         new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
     }),
+    prop_matrix: Function { rva: 0x4faa1d0, entry: &[0x48,0x89,0xc8,0x48,0x89,0xd1], rip_relative: &[] },
+    prop_lookup: Function { rva: 0x50ed6c0, entry: &[0xb8,0x11,0x05,0x00,0x00,0x48,0x8d,0x15], rip_relative: &[] },
+    arm_palettes: [
+        Function { rva: 0x4e332b0, entry: &[0x41,0x57,0x41,0x56,0x41,0x55], rip_relative: &[] },
+        Function { rva: 0x534d620, entry: &[0x41,0x57,0x41,0x56,0x41,0x54], rip_relative: &[] },
+    ],
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },

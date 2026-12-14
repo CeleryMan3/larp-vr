@@ -1,20 +1,27 @@
-# LarpCity VR 0.9.6 — Standalone PCVR Mod
+# LarpCity VR 0.9.7 — Standalone PCVR Mod
 
 A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr) v0.9.5**, which runs on **[VODKA (`skuza-oss/vodka` v0.7.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and was inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
-**AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. This release integrates [Rivas1985’s v0.9.6 changes](https://github.com/Rivas1985/larp-vr/releases/tag/v0.9.6). See [VR setup and troubleshooting](VR-README.md).
+**AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. This release builds on [Rivas1985’s v0.9.6 changes](https://github.com/Rivas1985/larp-vr/releases/tag/v0.9.6). See [VR setup and troubleshooting](VR-README.md).
 
 > **No original game files are included.** Supply your own game files (`Game` folder). The core components — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — are bundled in the standalone release zip.
 
 ---
 
-## What’s new in LarpCity VR 0.9.6
+## What’s new in LarpCity VR 0.9.7
+
+- **Experimental 6DoF Motion Controls** animate both arms in first person. Enable them under **F10 → VR**. Wrist Pitch adjusts hand orientation. Controller Aim (LT) remains a separate setting.
+- **Held items** follow the wrist through movement and turns. The renderer refreshes the attachment if a newer pose arrives before the draw.
+- **Stereo stability** improvements filter small eye spacing fluctuations to reduce unnecessary frame generation resets.
+- **VR Advanced** adds adaptive LOD, HUD follow, pacing diagnostics and experimental hybrid edge fill. See the [VR guide](VR-README.md) for setup and [Kestrel Next](https://github.com/niansi12580/kestrel-next) credits.
+
+## Changes in 0.9.6
 
 - **Alternate Frame Warping** with native fallback, motion correction and separate per-eye DLSS frame generation. The original AFW-only mode remains available.
 - **F9 performance display** counts complete pairs in Synced Stereo and measures distinct post-AFW submissions when interpolation is active.
 
 - **Fix: the player crouched when you moved the controllers.** The motion "fist punch" pressed B on every fast hand movement, and B crouches on the default layout. The punch is removed; B now comes only from the controller's own B button.
-- **Motion aim follows your hand (LT only).** With F10 → VR → Motion Controls on, aiming with the controller works only while LT is held. About 0.1 s after you press LT, the character's aim turns to where the right controller points, then keeps following it on every game frame. It no longer starts at the centre of the view, so the gun, the reticle and the hand markers line up.
+- **Controller Aim (LT)** is available independently of skeletal tracking.
 - **Fix: the first-person view slowly drifted a few degrees in yaw from the headset.** A thumb resting on a VR stick briefly counted as a stick turn, and the body's catch-up turn leaked into the view on those frames. Releasing LT also snapped the view to where the gun had turned. Stick turns now need a clear push (on at 30 %, off at 15 %), and the view stays where it was when you release LT.
 - **Fix: zoomed cutscenes, an oversized pause menu, and HUD/subtitles outside the headset's view.** larp-vr v0.9.5 runs the ultrawide "any resolution" patches for the VR resolutions, which re-lay the UI and cutscene framing for the headset's aspect and render a larger frame than the headset shows. In VR the resolution goes to the game as asked again, without those patches, as it did up to LarpCity VR 0.9.3 (and larp-vr v0.8.0). The full resolution is kept.
 - **HUD centring down to 30 %, default 40 %.** F10 → VR → VR HUD Scale now goes down to 30 % (it stopped at 50 %), pulling the HUD, subtitles and F9 overlay further into the headset's sweet spot. The default is now 40 % (was 68 %).
@@ -29,7 +36,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 ## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.9.6-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
+2. Download and extract **`larp-vr-v0.9.7-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
    - No separate LarpCity/VODKA install is required.
    - No manual DLSS DLL downloads are required — all DLSS / DLSS-FG / DLSS-RR / DLSS-NR files are pre-bundled.
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
@@ -89,7 +96,7 @@ Requires Rust (`rust-toolchain.toml`), Visual Studio Build Tools, and Windows SD
 
 ```powershell
 cargo build --release -p larp
-powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.6
+powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.7
 ```
 
 See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scripts.
@@ -108,7 +115,7 @@ See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scri
 
 ## Em português
 
-**LarpCity VR 0.9.6** inclui as alterações de Rivas1985 e usa AER + PureDark AFW + DLSS FG por padrão em novos perfis do larp-vr (que já usa o VODKA v0.7.0). Em relação ao original, ele:
+**LarpCity VR 0.9.7** inclui as alterações de Rivas1985 e usa AER + PureDark AFW + DLSS FG por padrão em novos perfis do larp-vr (que já usa o VODKA v0.7.0). Em relação ao original, ele:
 
 - remove o soco por movimento, que fazia o personagem se abaixar;
 - faz a mira pelo controle funcionar só com LT, alinhada ao controle direito cerca de 0,1 s depois de apertar;

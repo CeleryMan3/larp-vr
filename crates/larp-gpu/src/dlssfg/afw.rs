@@ -31,6 +31,7 @@ pub(crate) struct Interpolator {
     output: [Option<ID3D12Resource>; 2],
     last: Option<(u64, usize, f32, [View; 2], Instant)>,
     failed: bool,
+    resets: [u32; 6],
 }
 
 impl Drop for Interpolator {
@@ -40,6 +41,10 @@ impl Drop for Interpolator {
 }
 
 impl Interpolator {
+    pub fn take_resets(&mut self) -> [u32;6] {
+        std::mem::take(&mut self.resets)
+    }
+
     pub fn has_resources(&self) -> bool {
         self.failed || self.features[0].is_some()
     }
@@ -128,13 +133,19 @@ impl Interpolator {
             other.matrix[3][i] += other.matrix[0][i] * offset;
         }
         views[1 - pair.current] = View::of(&other, &inputs).ok_or("invalid eye pose")?;
-        let previous = self.last.filter(|(seq, eye, base, prev, when)| {
-            seq.checked_add(1) == Some(pair.seq)
-                && *eye != pair.current
-                && (base - pair.baseline).abs() < 0.0001
-                && (prev[0].fov - view.fov).abs() < 0.01
-                && when.elapsed() < Duration::from_millis(100)
-        });
+        let reason = match &self.last {
+            None => Some(0),
+            Some((seq, ..)) if seq.checked_add(1) != Some(pair.seq) => Some(1),
+            Some((_, eye, ..)) if *eye == pair.current => Some(2),
+            Some((_, _, base, ..)) if !((base - pair.baseline).abs() < 0.0001) => Some(3),
+            Some((_, _, _, prev, _)) if !((prev[0].fov - view.fov).abs() < 0.01) => Some(4),
+            Some((.., when)) if when.elapsed() >= Duration::from_millis(100) => Some(5),
+            _ => None,
+        };
+        let previous = if let Some(i) = reason {
+            self.resets[i] += 1;
+            None
+        } else { self.last };
         for i in 0..2 {
             if self.features[i]
                 .as_ref()
@@ -230,7 +241,13 @@ mod tests {
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
                 .unwrap();
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            for seq in 1..=4 {
+            let mut filter = crate::vr::cadence::EyeSpacing::default();
+            let mut stable = 0;
+            for seq in 1..=12 {
+                let mm = if seq%2==0 {59.3} else {59.5};
+                if let Some(value) = filter.observe(mm) { stable = value; }
+                // First 4 frames reproduce raw IPD jitter, then hold a filtered baseline.
+                let baseline = if seq<=4 {mm * 0.001} else {stable as f32 * 0.0001};
                 let a: ID3D12CommandAllocator = device
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                     .unwrap();
@@ -256,7 +273,7 @@ mod tests {
                             aspect: 1920. / 1080.,
                         },
                         current: seq as usize % 2,
-                        baseline: 0.06,
+                        baseline,
                         seq,
                     },
                 );
@@ -265,8 +282,9 @@ mod tests {
                 queue.Signal(&fence, seq).unwrap();
                 fence.SetEventOnCompletion(seq, Default::default()).unwrap();
                 device.GetDeviceRemovedReason().unwrap();
-                assert_eq!(result.unwrap().is_some(), seq > 1);
+                assert_eq!(result.unwrap().is_some(), seq > 5);
             }
+            assert_eq!(state.take_resets(),[1,0,0,4,0,0]);
         }
     }
 }

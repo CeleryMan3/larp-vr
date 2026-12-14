@@ -13,6 +13,8 @@
 
 pub mod openxr;
 mod stereo;
+mod comfort;
+pub use comfort::{adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
 mod pd;
 pub(crate) mod cadence;
 #[cfg(test)]
@@ -226,6 +228,58 @@ static VIEW_DECOUPLE_PITCH_URAD: AtomicI32 = AtomicI32::new(0);
 static AIM_RETICLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AIM_RETICLE_TX_1E6: AtomicI32 = AtomicI32::new(0);
 static AIM_RETICLE_TY_1E6: AtomicI32 = AtomicI32::new(0);
+
+// The same model-space projection previously used by the visual marker.
+static VISUAL_ATTACHMENT: Mutex<Option<(std::time::Instant,[f32;3])>> = Mutex::new(None);
+pub fn set_visual_attachment(axis:Option<[f32;3]>) {
+    *VISUAL_ATTACHMENT.lock().unwrap_or_else(|e|e.into_inner()) =
+        axis.map(|a|(std::time::Instant::now(),a));
+}
+
+fn attachment_axis() -> Option<[f32;3]> {
+    (*VISUAL_ATTACHMENT.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|(at,_)|at.elapsed()<std::time::Duration::from_millis(160))
+        .map(|(_,axis)|axis)
+}
+
+fn look_target(axis:Option<[f32;3]>, raw:[f32;3]) -> Option<[f32;2]> {
+    match axis {
+        Some([r,f,u]) => (f>0.15).then(||[(r/f).atan(),(u/f).atan()]),
+        None => (raw[2]< -0.5).then(||[(raw[0]/-raw[2]).atan(),(raw[1]/-raw[2]).atan()])
+    }
+}
+
+fn marker_flags(show:bool, sampled:bool, attached:bool) -> u32 {
+    if !show { 0 } else if sampled { F_RETICLE | F_HIDE_UI_CENTER }
+    else if attached { F_HIDE_UI_CENTER } else { 0 }
+}
+
+#[test]
+fn visible_model_overrides_high_right_controller() {
+    let raw = [6.,5.,-10.];
+    let normal = look_target(None,raw).unwrap();
+    assert!(normal[0]>0.5 && normal[1]>0.4);
+    assert_eq!(look_target(Some([0.,1.,0.]),raw),Some([0.,0.]));
+    let mut camera = normal;
+    for _ in 0..12 {
+        let goal=look_target(Some([-0.2,0.8,-0.1]),raw).unwrap();
+        for i in 0..2 {
+            camera[i]+=((goal[i]-camera[i])*0.5).clamp(-0.25,0.25);
+        }
+    }
+    assert!((camera[0].tan()+0.25).abs()<0.001);
+    assert!((camera[1].tan()+0.125).abs()<0.001);
+    assert_eq!(look_target(Some([0.,-1.,0.]),raw),None);
+}
+
+#[test]
+fn display_requires_game_sample_and_keeps_idle_mask() {
+    assert_eq!(marker_flags(true,false,true),F_HIDE_UI_CENTER);
+    assert_eq!(marker_flags(true,true,true),F_HIDE_UI_CENTER|F_RETICLE);
+    assert_eq!(marker_flags(true,true,false),F_HIDE_UI_CENTER|F_RETICLE);
+    assert_eq!(marker_flags(false,true,true),0);
+    assert_eq!(marker_flags(true,false,false),0);
+}
 
 pub fn set_aim_reticle(pos: Option<(f32, f32)>) {
     match pos {
@@ -559,6 +613,7 @@ static VR_CONTROLLER: Mutex<VrControllerState> = Mutex::new(VrControllerState {
     right_thumbrest: false,
     menu: false,
     left_pos: XrVector3f { x: 0.0, y: 0.0, z: 0.0 },
+    grips:[None;2],
     left_pos_valid: false,
     right_pos: XrVector3f { x: 0.0, y: 0.0, z: 0.0 },
     right_pos_valid: false,
@@ -732,6 +787,12 @@ pub fn save_settings() {
          perf_overlay = {}\n\
          console_profile = {}\n\
          dpad_mod = {}\n\
+         adaptive_lod = {}\n\
+         pacing_trace = {}\n\
+         hud_follow = {}\n\
+         hybrid_fill = {}\n\
+         wrist_pitch_deg = {}\n\
+         skeletal_ik = {}\n\
          fps_lock = {}\n\
          rt_history_fix = {}\n\
          rt_refl_history = {}\n\
@@ -768,6 +829,12 @@ pub fn save_settings() {
         crate::overlay::perf::size() as u32,
         console_profile(),
         dpad_mod_mode(),
+        adaptive_lod(),
+        pacing_trace(),
+        hud_follow(),
+        hybrid_fill(),
+        wrist_pitch_deg(),
+        tracked_hands(),
         fps_lock_mode(),
         rt_history_fix(),
         rt_refl_history(),
@@ -840,6 +907,12 @@ fn load_saved_settings() {
                 set_fps_lock_mode(u32::from(b));
                 loaded += 1;
             },
+            "adaptive_lod" => if let Ok(n) = val.parse::<u32>() { set_adaptive_lod(n); loaded += 1; },
+            "pacing_trace" => if let Ok(n) = val.parse::<u32>() { set_pacing_trace(n); loaded += 1; },
+            "hud_follow" => if let Ok(n) = val.parse::<u32>() { set_hud_follow(n); loaded += 1; },
+            "hybrid_fill" => if let Ok(n) = val.parse::<u32>() { set_hybrid_fill(n); loaded += 1; },
+            "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
+            "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {
                 set_fps_lock_mode(n);
                 loaded += 1;
@@ -2414,8 +2487,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut post = crate::dlssfg::afw::Interpolator::default();
     let mut post_frames = 0u64;
     let mut period = cadence::Period::default();
+    let mut eye_spacing = cadence::EyeSpacing::default();
     let mut meter = cadence::Meter::default();
     let mut midpoint_time = None;
+    let mut governor = comfort::Governor::default();
+    let mut trace = comfort::Trace::default();
+    let mut follow = comfort::Follow::default();
     let mut deferred = 0u32;
     let mut repeated_real = 0u32;
     let mut prev_asw_left: Option<(u64, [f32; 3])> = None;
@@ -2476,6 +2553,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
         };
 
+        let work = (pacing_trace()!=0).then(std::time::Instant::now);
         // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and hand poses).
         let cs = xr.poll_controllers(frame.predicted_display_time);
         *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = cs;
@@ -2699,6 +2777,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             ref_pos = Some(head_pos);
             hold_pos = head_pos;
         }
+        if tracked_hands()!=0 || IK_LIVE.load(Ordering::Relaxed) {
+            update_grips(&cs,raw_head_pos,head_q,head_on && frame.position_valid && frame.orientation_valid && cs.active);
+        }
+        let period_ns = DISPLAY_PERIOD_NS.load(Ordering::Relaxed);
+        let real = FG_REAL_COPIES.load(Ordering::Relaxed);
+        // Synced stereo produces two eye copies per game frame.
+        governor.frame(frame.predicted_display_time,head_on && !stereo_synced() && frame.should_render,period_ns,real);
+        let hud_delta=follow.update(if head_on && frame.orientation_valid {hud_follow()}else{0},
+            frame.predicted_display_time,RECENTER_GEN.load(Ordering::Relaxed),yaw,pitch);
         was_head_on = head_on;
         let rot_mat = if head_on && frame.orientation_valid {
             let dead_rad = (HEAD_DEAD_X100.load(Ordering::Relaxed) as f32 * 0.01).to_radians();
@@ -2730,17 +2817,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let tp_aiming = !in_veh && third_person_active() && gamepad_aiming && !gun_aiming;
             THIRD_PERSON_AIMING.store(tp_aiming, Ordering::Relaxed);
             let (dy_add, mut dp_add) = if gun_aiming {
-                // Closed-loop 6DoF decoupled VR gun aiming:
-                // - Right hand 3D orientation (`right_aim_quat`) + 6DoF physical hand translation
-                //   (`right_pos - head_pos` in head-local space) steer the title's weapon aim via `look_pull`.
-                // - Drawn camera in `PropagateFromCamFrame` is locked to its entry anchor rotated
-                //   ONLY by `(yaw - anchor_y, pitch - anchor_p)` so aiming the gun NEVER moves your head,
-                //   while `vrstereo.hlsl` draws a 3D holographic reticle at the exact bullet ray!
-                // Closed loop on the game's own aim: ~0.1 s after LT goes down, and on every new
-                // game aim sample after that, turn the game's aim by part of the angle between
-                // where it points (the reticle, in the drawn head view) and where the controller
-                // points (its aim ray, seen from the eyes at 12 m). The gun ends up where the hand
-                // points instead of starting at the centre of the view.
+                // Match the drawn attachment when present. Keep the original
+                // controller mapping for sessions without skeletal tracking.
                 let started = *aim_start_ms.get_or_insert(now_ms);
                 let mut d_aim_y = 0.0f32;
                 let mut d_aim_p = 0.0f32;
@@ -2768,13 +2846,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         hand[1] + dir[1] * AIM_DIST_M,
                         hand[2] + dir[2] * AIM_DIST_M,
                     ];
-                    if target[2] < -0.5 {
-                        let want_r = (target[0] / -target[2]).atan();
-                        let want_u = (target[1] / -target[2]).atan();
+                    let axis = if tracked_hands()!=0 && !third_person_active() && cs.active {
+                        attachment_axis()
+                    } else { None };
+                    if let Some([want_r,want_u]) = look_target(axis,target) {
                         let have_r = (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6).atan();
                         let have_u = (AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6).atan();
                         let err_r = want_r - have_r;
                         let err_u = want_u - have_u;
+                        if axis.is_some() && seq % 30 == 0 {
+                            vr_log(&format!("vr: model camera error degrees=({:.2},{:.2})",err_r.to_degrees(),err_u.to_degrees()));
+                        }
                         // Half the error per game sample: settles in a few frames without overshoot
                         // (the next sample may still predate this turn).
                         const AIM_LOOP_GAIN: f32 = 0.5;
@@ -3298,8 +3380,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let dy = frame.views[1].pose.position.y - frame.views[0].pose.position.y;
             let dz = frame.views[1].pose.position.z - frame.views[0].pose.position.z;
             let xr_ipd_mm = (dx * dx + dy * dy + dz * dz).sqrt() * 1000.0;
-            if xr_ipd_mm.is_finite() && (45.0..=85.0).contains(&xr_ipd_mm) {
-                IPD_MM_X10.store((xr_ipd_mm * 10.0).round() as u32, Ordering::Relaxed);
+            if frame.position_valid && let Some(value) = eye_spacing.observe(xr_ipd_mm) {
+                IPD_MM_X10.store(value, Ordering::Relaxed);
             }
             let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
             if cs.eye_gaze_valid && tw > 0.05 && th > 0.05 {
@@ -3354,6 +3436,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let afw = afw_old.as_ref().zip(depth_snap.as_ref());
             if afw.is_some() {
                 flags |= stereo::F_AFW;
+                if hybrid_fill()!=0 { flags |= stereo::F_HYBRID; }
             }
             let has_depth_tex = depth_snap.as_ref().is_some_and(|d| d.depth.is_some());
             if color_r.is_some() {
@@ -3361,22 +3444,34 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             } else if stereo_mono() || !has_depth_tex || ipd_m <= 1e-5 {
                 flags |= F_FLAT;
             }
+            let mut ui_scale=1.0;
             if ui_tex.is_some() {
                 flags |= F_HAS_UI;
+                if hud_delta != [0.;2] {
+                    flags |= stereo::F_FOLLOW;
+                    ui_scale=f32::from_bits(pack_f16x2(hud_delta[0]/(2.*tw), hud_delta[1]/(2.*th)));
+                }
             }
             if xr.eyes[0].format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
                 flags |= F_OUT_LINEAR;
             }
             let in_veh_now = in_vehicle();
-            let reticle_on = head_on && !overlay_open && !in_veh_now && AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
-            if reticle_on {
-                flags |= F_RETICLE;
+            // Draw only the title camera sample in the same scene coordinates
+            // as the image. Preserve the measured position during camera movement.
+            let show = head_on && !overlay_open && !in_veh_now && motion_controls();
+            let sampled = AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
+            let attached = tracked_hands() != 0 && !third_person_active() && cs.active
+                && attachment_axis().is_some();
+            flags |= marker_flags(show,sampled,attached);
+            let (reticle_tx,reticle_ty) = if flags & F_RETICLE != 0 {
+                (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6,
+                 AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6)
+            } else { (0.,0.) };
+            static PREV_MARKER: AtomicU32 = AtomicU32::new(0);
+            let source = u32::from(flags & F_RETICLE != 0);
+            if PREV_MARKER.swap(source, Ordering::Relaxed) != source {
+                vr_log(&format!("vr: reticle source={} HUD_layer={} offset=({reticle_tx:.3},{reticle_ty:.3})", ["off","camera"][source as usize],ui_tex.is_some()));
             }
-            if head_on && !overlay_open && (in_veh_now || (motion_controls() && cs.active)) {
-                flags |= F_HIDE_UI_CENTER;
-            }
-            let reticle_tx = if reticle_on { AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6 } else { 0.0 };
-            let reticle_ty = if reticle_on { AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6 } else { 0.0 };
 
             let clamp_tw = tw;
             let clamp_th = th;
@@ -3502,7 +3597,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 clamp_th,
                 // HUD centering is now applied directly on the title's 3840x2160 HUD render pass in
                 // `draw.rs::hud_viewport()` (covers both SDR & HDR without double-shrinking).
-                ui_scale: 1.0,
+                ui_scale,
                 aim_shift: afw.map_or(aim_shift_cur, |(_, d)| d.motion_scale[1]),
                 hand_r,
                 hand_l,
@@ -3618,8 +3713,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         lock_label()
                     ));
                     if post_selected {
+                        let resets = post.take_resets();
+                        vr_log(&format!("vr: FG history restarts [start, sequence, eye, spacing, FOV, timeout]={resets:?}, IPD={:.1}mm filtered_samples={}",ipd_mm(),eye_spacing.suppressed));
                         vr_log(&format!("vr: AFW FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}"));
                     }
+                    eye_spacing.suppressed=0;
+                    vr_log(&format!("vr: skeletal IK enabled={} first_person={} vehicle={} grips={:?} head_live={head_on}",tracked_hands(),!third_person_active(),in_vehicle(),cs.grips.map(|g|g.is_some())));
                     deferred = 0;
                     repeated_real = 0;
                     pace_repeats = 0;
@@ -3666,6 +3765,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             vr_log(&format!("vr: OpenXR end_frame failed: {e}"));
             tracing::warn!(error = %e, "vr: OpenXR end_frame failed");
         } else {
+            trace.record(frame.predicted_display_time,period_ns,real,work);
             if post_selected { meter.publish(elapsed_ms(), submitted_pair); }
             static LOGGED_END: AtomicBool = AtomicBool::new(false);
             if !LOGGED_END.swap(true, Ordering::Relaxed) {
@@ -3930,4 +4030,51 @@ fn finish_dump_readback(
         let _ = f.write_all(&rgb);
         vr_log(&format!("vr: dumped lossless GPU frame {w}x{h} (fmt={}) -> {}", fmt.0, path.display()));
     }
+}
+
+static WRIST_PITCH: AtomicI32 = AtomicI32::new(0);
+pub fn wrist_pitch_deg() -> i32 { WRIST_PITCH.load(Ordering::Relaxed) }
+pub fn set_wrist_pitch_deg(deg: i32) { WRIST_PITCH.store(deg.clamp(-90,90), Ordering::Relaxed); }
+
+// Take both hands and the head from the same xrLocateViews tick. Positions
+// and axes are in the unrolled camera basis (+X right, +Y up, -Z ahead).
+#[derive(Clone,Copy)]
+pub struct GripSample {
+    pub offset:[f32;3],
+    pub forward:[f32;3],
+    pub up:[f32;3],
+}
+static IK_LIVE: AtomicBool=AtomicBool::new(false);
+static IK_POSES: Mutex<Option<(std::time::Instant,[Option<GripSample>;2])>>=Mutex::new(None);
+
+fn wrist_tilt() -> XrQuaternionf {
+    let half = 0.5 * (wrist_pitch_deg() as f32).to_radians();
+    XrQuaternionf { x:half.sin(), y:0., z:0., w:half.cos() }
+}
+
+fn update_grips(cs:&VrControllerState,center:[f32;3],head:XrQuaternionf,live:bool){
+    let active=live && tracked_hands()!=0 && !in_vehicle() && !third_person_active();
+    let inv=q_conj(q_norm(q_mul(head,q_from_z_roll(-quat_to_ypr(head).2))));
+    let hands=cs.grips.map(|pose|{
+        let pose=pose?;
+        let p=pose.position;
+        let offset=q_rotate(inv,[p.x-center[0],p.y-center[1],p.z-center[2]]);
+        let distance=offset.iter().map(|x| x*x).sum::<f32>();
+        if !(0.0001..2.56).contains(&distance) {return None;}
+        let tilt = wrist_tilt();
+        let q=q_norm(q_mul(q_mul(inv,pose.orientation),tilt));
+        Some(GripSample{offset:offset.map(|x| x*world_scale()),
+            forward:q_rotate(q,[0.,0.,-1.]),up:q_rotate(q,[0.,1.,0.])})
+    });
+    *IK_POSES.lock().unwrap_or_else(|e|e.into_inner())=active.then_some((std::time::Instant::now(),hands));
+    IK_LIVE.store(active,Ordering::Release);
+}
+
+pub fn grip_samples()->Option<[Option<GripSample>;2]>{
+    grip_sample_frame().map(|(_,hands)|hands)
+}
+
+pub fn grip_sample_frame()->Option<(std::time::Instant,[Option<GripSample>;2])>{
+    let (when,hands)=(*IK_POSES.lock().unwrap_or_else(|e|e.into_inner()))?;
+    (when.elapsed()<Duration::from_millis(100) && hands.iter().any(Option::is_some)).then_some((when,hands))
 }

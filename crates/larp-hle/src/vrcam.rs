@@ -315,6 +315,11 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
         }
 
+        // Use the center camera, before any per-eye shift.
+        if !larp_gpu::vr::synced_freeze_active() {
+            crate::arm_ik::camera(*f);
+        }
+
         // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
         //    tag stamped into `camFrame.near` bits `1..6` (64-slot ring) for ALL VR modes (Depth 3D,
         //    Mono, AER, Synced) so `dlssfg` binds the exact rendered `head_q` directly to each frame!

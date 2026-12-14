@@ -2,6 +2,42 @@
 //! desktop swapchain. A repeated submission with a newer head pose is not FG.
 use std::sync::atomic::{AtomicU32, Ordering};
 
+// Quantize the filtered stereo baseline once for both the title and AFW.
+// Small per-refresh eye pose fluctuations must not invalidate DLSS history.
+#[derive(Default)]
+pub(crate) struct EyeSpacing {
+    current: u32,
+    mean: f32,
+    sustained: u8,
+    pub(super) suppressed: u32,
+}
+impl EyeSpacing {
+    pub(crate) fn observe(&mut self, mm: f32) -> Option<u32> {
+        if !(45.0..=85.0).contains(&mm) {
+            self.sustained = 0;
+            return None;
+        }
+        let sample = mm * 10.;
+        if self.current == 0 {
+            self.mean = sample;
+        } else {
+            self.mean += (sample - self.mean) * 0.2;
+            if (self.mean - self.current as f32).abs() < 3.0 {
+                self.sustained = 0;
+            } else {
+                self.sustained += 1;
+            }
+            if self.sustained < 6 {
+                self.suppressed += u32::from(sample.round() as u32 != self.current);
+                return None;
+            }
+        }
+        self.sustained = 0;
+        self.current = self.mean.round() as u32;
+        Some(self.current)
+    }
+}
+
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn shown_fps() -> Option<f64> {
@@ -101,6 +137,21 @@ pub(crate) fn simulate_72hz() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eye_spacing_rejects_jitter_but_tracks_real_adjustments() {
+        let mut ipd = EyeSpacing::default();
+        assert_eq!(ipd.observe(f32::NAN),None);
+        assert_eq!(ipd.observe(59.4),Some(594));
+        for i in 0..300 {
+            assert_eq!(ipd.observe([59.3,59.5,59.4][i%3]),None);
+        }
+        assert_eq!(ipd.suppressed,200);
+        assert_eq!(ipd.observe(70.),None);
+        for _ in 0..60 {ipd.observe(64.);}
+        assert!(ipd.current.abs_diff(640)<=3);
+        assert_eq!(ipd.observe(0.),None);
+    }
+
     #[test]
     fn early_copies_keep_even_motion() {
         for period in [13_888_889i64, 11_111_111] {

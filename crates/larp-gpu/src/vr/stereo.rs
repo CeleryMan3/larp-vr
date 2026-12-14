@@ -17,6 +17,8 @@ const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
 const TABLES: u32 = 32;
 
+pub(crate) const F_HYBRID: u32 = 1 << 13;
+pub(crate) const F_FOLLOW: u32 = 1 << 14;
 pub(crate) const F_AFW: u32 = 1 << 12;
 
 pub(super) fn motion_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -764,6 +766,76 @@ mod tests {
             afw_baseline: 0.064,
         };
 
+        if std::env::var_os("LARP_TEST_RETICLE").is_some() {
+            // Synthetic white HUD over black. Check both eye textures after composition.
+            let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            let white = make_tex(512,512,DXGI_FORMAT_R8G8B8A8_UNORM,rt);
+            let black = make_tex(src_w,src_h,DXGI_FORMAT_R8G8B8A8_UNORM,rt);
+            let mut c = base;
+            let idle = std::env::var_os("LARP_IDLE").is_some();
+            let model = std::env::var_os("LARP_MODEL").is_some();
+            c.flags = F_HIDE_UI_CENTER | F_HAS_UI | F_AER;
+            if !idle { c.flags |= F_RETICLE; }
+            let (x,y) = if std::env::var_os("LARP_OFFSET").is_some() { (0.28f32,-0.18f32) } else { (0.,0.) };
+            c.reticle_tx = x;
+            c.reticle_ty = y;
+            // Perturb the scene independently of the display-space pointer.
+            let (s,k) = (if model {0.0f32} else {0.045f32}).sin_cos();
+            c.rot = [k,0.,s,0.,1.,0.,-s,0.,k];
+            unsafe {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc,None).unwrap();
+                let heap:ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+                    Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors:2,..Default::default()
+                }).unwrap();
+                let mut handle = heap.GetCPUDescriptorHandleForHeapStart();
+                for (tex,color) in [(&white,[1.;4]),(&black,[0.,0.,0.,1.])] {
+                    device.CreateRenderTargetView(tex,None,handle);
+                    list.ClearRenderTargetView(handle,&color,None);
+                    list.ResourceBarrier(&[transition(tex,rt,read)]);
+                    handle.ptr += device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+                }
+                stereo.record(&device,&list,&black,Some(&black),Some(&dep),None,None,Some(&white),[&xr_l,&xr_r],c,42,42).unwrap();
+                let out = [&xr_l,&xr_r].map(|t| {
+                    list.ResourceBarrier(&[transition(t,rt,copy)]);
+                    crate::capture::read_back(&device,&list,t).unwrap()
+                });
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence,1).unwrap();
+                fence.SetEventOnCompletion(1,Default::default()).unwrap();
+                for (eye,(buf,fp)) in out.into_iter().enumerate() {
+                    let mut p = std::ptr::null_mut();
+                    buf.Map(0,None,Some(&mut p)).unwrap();
+                    let row = |j:usize| std::slice::from_raw_parts(p.cast::<u8>().add(fp.Offset as usize +
+                        fp.Footprint.RowPitch as usize * j).cast::<u32>(),eye_w as usize);
+                    let center = (if eye==0 {1.0} else {0.85}) * eye_w as f32 / 1.85;
+                    let dx = if eye==0 {0.0026} else {-0.0026};
+                    let projected = (k*(x+dx)+s)/(k-s*(x+dx));
+                    let px = (center + projected * eye_w as f32 / 1.85) as usize;
+                    let py = ((0.95-y/(k-s*(x+dx)))*eye_h as f32/1.9) as usize;
+                    let pixel = row(py)[px];
+                    let middle = row(eye_h as usize/2);
+                    let i = center as usize;
+                    println!("eye {eye} pixel {px},{py} rgba={pixel:x}");
+                    if !idle {
+                        assert!(pixel&255 > 240 && (pixel>>8)&255 < 15 && (pixel>>16)&255 < 15);
+                        let edge = row(py)[px+22];
+                        assert!(edge&255 <= (edge>>8)&255);
+                    } else {
+                        assert_eq!(middle[i]&0xffffff,0);
+                    }
+                    assert_eq!(middle[i+60]&0xffffff,0);
+                    assert_eq!(middle[i+360]&0xffffff,0xffffff);
+                    if x != 0. {assert_eq!(middle[i]&0xffffff,0);}
+                    buf.Unmap(0,None);
+                }
+                windows::Win32::Foundation::CloseHandle(event).unwrap();
+            }
+            return;
+        }
         let mut fval = 0u64;
         let mut run_case = |label: &str, c: StereoConstants, use_r: bool, vary_frame: bool, vary_depth: bool| {
             let iters = 40u64;
@@ -832,6 +904,12 @@ mod tests {
         afw.aim_shift = 1.0;
         afw.asw_stale_eye = 0;
         run_case("AFW (Bilinear)", afw, true, true, true);
+        afw.flags |= F_HYBRID;
+        run_case("Native AFW hybrid", afw, true, true, true);
+        afw.asw_stale_eye = 2;
+        afw.flags |= F_FOLLOW;
+        afw.ui_scale=f32::from_bits(super::super::pack_f16x2(0.05,0.03));
+        run_case("Reconstructed pair + HUD", afw, true, true, true);
         run_case("Repeated OpenXR Frame (Exact Cache Hit)", c_aer_fast, true, false, false);
     }
 }

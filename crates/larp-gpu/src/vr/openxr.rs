@@ -773,6 +773,8 @@ pub struct VrControllerState {
     pub right_stick_click: bool,
     pub right_thumbrest: bool,
     pub menu: bool,
+    /// Validated left and right grip poses, independent of the right aim ray.
+    pub grips: [Option<XrPosef>; 2],
     pub left_pos: XrVector3f,
     pub left_pos_valid: bool,
     pub right_pos: XrVector3f,
@@ -806,6 +808,10 @@ struct ControllerActions {
     right_pose: XrAction,
     left_space: XrSpace,
     right_space: XrSpace,
+    left_pointer: XrAction,
+    left_pointer_space: XrSpace,
+    glove_pose: XrAction,
+    glove_space: XrSpace,
     eye_gaze_pose: XrAction,
     eye_gaze_space: XrSpace,
     left_haptic: XrAction,
@@ -1604,8 +1610,19 @@ impl OpenXrSession {
         let right_stick_click = get_b(a.right_stick_click);
         let right_thumbrest = get_b(a.right_thumbrest);
         let menu = get_b(a.btn_menu);
-        let (left_pose, left_pos_valid, _) = locate(a.left_space);
+        let (left_pose, left_pos_valid, left_ori_valid) = locate(a.left_space);
         let (right_pose, right_pos_valid, right_aim_valid) = locate(a.right_space);
+        let mut grips = [None; 2];
+        if super::tracked_hands()!=0 {
+            let (right, pos, ori)=locate(a.glove_space);
+            let (left_pointer, _, left_valid) = locate(a.left_pointer_space);
+            // Grip anchors the palm. The runtime's pointing frame supplies wrist
+            // orientation, independently of the tracking origin of that frame.
+            grips = [
+                hand_pose(left_pose, left_pos_valid, left_ori_valid, left_pointer, left_valid),
+                hand_pose(right, pos, ori, right_pose, right_aim_valid),
+            ];
+        }
         let (eye_gaze_tan, eye_gaze_valid) = if a.eye_gaze_space != XR_NULL_HANDLE
             && self.view_space != XR_NULL_HANDLE
             && display_time != 0
@@ -1657,6 +1674,7 @@ impl OpenXrSession {
             right_stick_click,
             right_thumbrest,
             menu,
+            grips,
             left_pos: left_pose.position,
             left_pos_valid,
             right_pos: right_pose.position,
@@ -1798,6 +1816,10 @@ fn init_controller_actions(
     let res = (|| -> Result<ControllerActions, String> {
         let left_pose = make_action(b"left_pose", b"Left Hand Pose", XR_ACTION_TYPE_POSE_INPUT)?;
         let right_pose = make_action(b"right_pose", b"Right Hand Aim Pose", XR_ACTION_TYPE_POSE_INPUT)?;
+        let left_pointer = make_action(b"left_pointer",b"Left Hand Pointer",XR_ACTION_TYPE_POSE_INPUT).unwrap_or(XR_NULL_HANDLE);
+        let left_pointer_space = if left_pointer!=XR_NULL_HANDLE {make_space(left_pointer,"left_pointer")} else {XR_NULL_HANDLE};
+        let glove_pose=make_action(b"glove_pose",b"Right Hand Grip Pose",XR_ACTION_TYPE_POSE_INPUT).unwrap_or(XR_NULL_HANDLE);
+        let glove_space=if glove_pose!=XR_NULL_HANDLE {make_space(glove_pose,"glove_pose")} else {XR_NULL_HANDLE};
         let left_space = make_space(left_pose, "left_pose");
         let right_space = make_space(right_pose, "right_pose");
         let (eye_gaze_pose, eye_gaze_space) = if eye_gaze_ext {
@@ -1830,6 +1852,10 @@ fn init_controller_actions(
             right_pose,
             left_space,
             right_space,
+            left_pointer,
+            left_pointer_space,
+            glove_pose,
+            glove_space,
             eye_gaze_pose,
             eye_gaze_space,
             left_haptic: make_action(b"left_haptic", b"Left Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
@@ -1841,21 +1867,34 @@ fn init_controller_actions(
 
         let suggest = |profile: &str, pairs: &[(XrAction, &str)]| {
             let Some(prof_path) = xr_path(fns, instance, profile) else { return };
-            let bindings: Vec<XrActionSuggestedBinding> = pairs
+            let mut bindings: Vec<XrActionSuggestedBinding> = pairs
                 .iter()
                 .filter_map(|&(act, p)| xr_path(fns, instance, p).map(|binding| XrActionSuggestedBinding { action: act, binding }))
                 .collect();
             if bindings.is_empty() {
                 return;
             }
-            let info = XrInteractionProfileSuggestedBinding {
+            let original=bindings.len();
+            if a.glove_space!=XR_NULL_HANDLE && pairs.iter().any(|(act,_)| *act==a.right_pose)
+                && let Some(binding)=xr_path(fns,instance,"/user/hand/right/input/grip/pose") {
+                bindings.push(XrActionSuggestedBinding{action:a.glove_pose,binding});
+            }
+            let with_grips = bindings.len();
+            if a.left_pointer_space != XR_NULL_HANDLE && pairs.iter().any(|(act,_)| *act==a.left_pose)
+                && let Some(binding) = xr_path(fns,instance,"/user/hand/left/input/aim/pose") {
+                bindings.push(XrActionSuggestedBinding{action:a.left_pointer,binding});
+            }
+            let mut info = XrInteractionProfileSuggestedBinding {
                 ty: XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
                 next: ptr::null(),
                 interactionProfile: prof_path,
                 countSuggestedBindings: bindings.len() as u32,
                 suggestedBindings: bindings.as_ptr(),
             };
-            let _ = unsafe { (fns.suggest_bindings)(instance, &info) };
+            for count in [bindings.len(), with_grips, original] {
+                info.countSuggestedBindings = count as u32;
+                if xr_succeeded(unsafe { (fns.suggest_bindings)(instance, &info) }) { break; }
+            }
         };
 
         // Oculus / Meta Quest Touch (Quest 1/2/3/Pro, Rift S, Virtual Desktop, AirLink, Steam Link)
@@ -2003,6 +2042,12 @@ impl Drop for OpenXrSession {
                         let _ = (self.fns.stop_haptic)(self.session, &info);
                     }
                 }
+                if a.left_pointer_space != XR_NULL_HANDLE {
+                    let _ = (self.fns.destroy_space)(a.left_pointer_space);
+                }
+                if a.glove_space!=XR_NULL_HANDLE {
+                    let _= (self.fns.destroy_space)(a.glove_space);
+                }
                 if a.left_space != XR_NULL_HANDLE {
                     let _ = (self.fns.destroy_space)(a.left_space);
                 }
@@ -2061,5 +2106,36 @@ mod tests {
         assert_eq!(size_of::<XrActionSpaceCreateInfo>(), 64);
         assert_eq!(size_of::<XrSpaceLocation>(), 56);
         assert_eq!(xr_make_version(1, 0, 34), (1u64 << 48) | 34u64);
+    }
+}
+
+fn hand_pose(grip:XrPosef, position_valid:bool, orientation_valid:bool,
+             pointer:XrPosef, pointer_valid:bool)->Option<XrPosef>{
+    if !position_valid || !(orientation_valid || pointer_valid) {return None;}
+    let orientation = if pointer_valid {pointer.orientation} else {
+        // A grip-only runtime reports the palm axis instead of a pointing ray.
+        let k=std::f32::consts::FRAC_1_SQRT_2;
+        super::q_mul(grip.orientation,XrQuaternionf{x:-k,y:0.,z:0.,w:k})
+    };
+    Some(XrPosef{orientation,position:grip.position})
+}
+
+#[cfg(test)]
+mod hand_pose_tests {
+    use super::*;
+    #[test]
+    fn preserve_palm_origin_and_use_pointer_rotation() {
+        let mut grip=XrPosef::IDENTITY;
+        grip.position.x=0.24;
+        let k=std::f32::consts::FRAC_1_SQRT_2;
+        grip.orientation=XrQuaternionf{x:k,y:0.,z:0.,w:k};
+        for tracked in [false,true] {
+            let pose=hand_pose(grip,true,true,XrPosef::IDENTITY,tracked).unwrap();
+            assert_eq!(pose.position.x,0.24);
+            let v=super::super::q_rotate(pose.orientation,[0.,0.,-1.]);
+            assert!(v[1].abs()<0.0001 && v[2]< -0.9999);
+        }
+        assert!(hand_pose(grip,false,true,XrPosef::IDENTITY,true).is_none());
+        assert!(hand_pose(grip,true,false,XrPosef::IDENTITY,false).is_none());
     }
 }
