@@ -46,6 +46,23 @@ The preview shows the translated path. Check the runtime log for the actual upsc
 
 The graphics driver must expose Shader Model 6.6 and enhanced barriers through vkd3d-proton. Steam Deck and other integrated GPUs are unverified. For a game on removable storage, use its full path under `/run/media/` and confirm the drive is mounted before launching.
 
+## VR headset
+
+VR needs GE-Proton or Proton, whose `wineopenxr.dll` connects the game to the headset's software on Linux. It was developed with GE-Proton 10-34 and Monado's simulated headset. Other combinations, including WiVRn with a real headset, still need testers.
+
+The release ZIP does not contain these Linux scripts. Build from a checkout, as described [below](#build-from-a-source-checkout).
+
+1. Start the headset's software (WiVRn or Monado) and connect the headset **before** the game. The graphics device has to be made for it.
+2. Start the game as above with `LARP_VR=1`. With umu-launcher, also set `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1`, so that its container can see the headset's software.
+
+```bash
+LARP_VR=1 PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 bash linux/run.sh "/path/to/title" -- --console series-s
+```
+
+With `VODKA_RUNNER=wine`, `WINE` must be the `files/bin/wine` of GE-Proton or Proton, and `LD_LIBRARY_PATH` must include a folder with its `libopenxr_loader.so.1` (from `files/lib/x86_64-linux-gnu/`).
+
+The lines starting with `vr: Proton:` in `AppData/Local/larp/vr.log`, below the prefix's user folder, say whether the headset was found. Without one the game starts flat.
+
 ## Paths, options and troubleshooting
 
 - Saves default to `$XDG_DATA_HOME/vodka/data` (usually `~/.local/share/vodka/data`). The default prefix is a sibling named `proton` or `wine`. Cache defaults to `$XDG_CACHE_HOME/vodka` (usually `~/.cache/vodka`). Keep saves, prefix and cache separate and outside the source tree. Back up saves before changing builds or runners.
